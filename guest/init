@@ -1,0 +1,15 @@
+#!/bin/sh
+export PATH=/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs dev /dev
+
+if mount -t 9p -o trans=virtio,version=9p2000.L,msize=512000 9days /mnt
+then
+	exec switch_root /mnt /sbin/init
+	echo '9days: switch_root failed'
+else
+	echo '9days: root mount failed'
+fi
+exec /bin/sh

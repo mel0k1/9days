@@ -1,0 +1,10 @@
+all:V: kernel ramfs
+
+kernel:V:
+	sh mkkernel
+
+ramfs:V:
+	sh mkramfs
+
+clean:V:
+	rm -rf out

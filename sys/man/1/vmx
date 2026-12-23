@@ -142,6 +142,13 @@ option adds a
 .I virtio
 block device (a hard disk)
 with the argument as a disk image.
+.PP
+A
+.B -r
+option adds a
+.I virtio-9p
+device that serves the argument directory to the guest over 9P2000.L under the tag \fL9days\fR;
+it is how the Linux guest described below gets its root.
 .SS "Shared memory frame protocol"
 .PP
 With
@@ -206,6 +213,56 @@ where the options correspond to the \fLboot\fR options and the assignments to th
 .PP
 If the specified kernel is a Linux kernel (which must be 2.6.22 or newer and in \fLbzImage\fR format), \fIargs\fR are concatenated with spaces and passed as the \fIcmdline\fR (see \fLDocumentation/admin-guide/kernel-parameters.txt\fR).
 The first boot module is passed as the \fIinitrd\fR; any further boot modules are ignored.
+.SS "The Linux guest"
+.PP
+The
+.B guest
+directory in the tree builds a minimal Linux to run as a driver service under
+.IR vmx .
+It has no disk image: the kernel starts from a small initramfs, mounts the root file system from the
+.B virtio-9p
+device added by
+.B -r
+and runs the init found there, so the guest is a plain Plan 9 file tree that updates like any other.
+.PP
+Building runs on a Linux host with the usual kernel build tools, the kernel sources pointed to by
+.B $LINUX
+(default \fLguest/linux\fR)
+and a statically linked
+.B busybox
+pointed to by
+.BR $BUSYBOX .
+.B mk kernel
+configures the sources with
+.B guest/kernel.cfg
+on top of
+.L tinyconfig
+and leaves the image in
+.BR guest/out/bzImage ;
+.B mk ramfs
+packs
+.B guest/init
+with the busybox applets into
+.BR guest/out/initramfs.cpio.gz .
+.PP
+The initramfs init mounts the root with
+.IP
+\fLmount -t 9p -o trans=virtio,version=9p2000.L,msize=512000 9days /mnt\fR
+.PP
+and hands control to
+.B /sbin/init
+in it, dropping to a shell on the console when the mount fails.
+A typical run:
+.IP
+\fLvmx -r /usr/glenda/guestroot -m guest/out/initramfs.cpio.gz guest/out/bzImage console=ttyS0\fR
+.PP
+The
+.B -r
+argument is the directory the guest sees as
+.BR / .
+The kernel keeps
+.B amdgpu
+as a module, loaded with its firmware from the root file system.
 .SH SOURCE
 .B /sys/src/cmd/vmx
 .SH SEE ALSO

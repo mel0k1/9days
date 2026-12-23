@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+
+src=$(CDPATH= cd "$(dirname "$0")" && pwd)
+out=$src/out
+linux=${LINUX:-$src/linux}
+
+test -f "$linux/Makefile" || {
+	echo "mkkernel: no Linux tree, set LINUX=/path/to/linux" >&2
+	exit 1
+}
+
+mkdir -p "$out"
+make -C "$linux" tinyconfig
+cat "$src/kernel.cfg" >> "$linux/.config"
+make -C "$linux" olddefconfig
+make -C "$linux" -j "$(nproc)" bzImage
+cp "$linux/arch/x86/boot/bzImage" "$out/bzImage"
+echo "$out/bzImage"

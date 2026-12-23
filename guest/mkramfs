@@ -1,0 +1,27 @@
+#!/bin/sh
+set -e
+
+src=$(CDPATH= cd "$(dirname "$0")" && pwd)
+out=$src/out
+ram=$out/ramfs
+bb=${BUSYBOX:-busybox}
+
+command -v "$bb" >/dev/null 2>&1 || {
+	echo "mkramfs: no busybox, set BUSYBOX=/path/to/static/busybox" >&2
+	exit 1
+}
+
+rm -rf "$ram"
+mkdir -p "$ram/bin" "$ram/dev" "$ram/mnt" "$ram/proc" "$ram/sys"
+
+cp "$bb" "$ram/bin/busybox"
+chmod 755 "$ram/bin/busybox"
+for a in $("$ram/bin/busybox" --list); do
+	ln -sf busybox "$ram/bin/$a"
+done
+
+cp "$src/init" "$ram/init"
+chmod 755 "$ram/init"
+
+(cd "$ram" && find . | cpio -o -H newc) | gzip -9 > "$out/initramfs.cpio.gz"
+echo "$out/initramfs.cpio.gz"

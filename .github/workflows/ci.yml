@@ -14,3 +14,15 @@ jobs:
           for f in sys/src/9/pc64/main.c sys/src/9/pc/main.c rc/bin/sysinfo rc/bin/termrc rc/bin/cpurc sys/lib/dist/mkfile; do
             grep -q 9days "$f" || { echo "$f: 9days branding missing"; exit 1; }
           done
+
+  build:
+    runs-on: ubuntu-latest
+    # the cross toolchain bootstraps 6c/6l/6a from this repo's own sources
+    # and compiles every vmx source with the real 6c; the final link still
+    # needs a plan9 ar for archive member pulling, so this job is advisory
+    # until ar is bootstrapped too
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: cross-build toolchain and vmx
+        run: scripts/crossbuild.sh

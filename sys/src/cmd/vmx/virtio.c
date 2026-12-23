@@ -1301,7 +1301,7 @@ v9pstep(char *cur, char *nm, char **np, Qid *q)
 
 	*np = nil;
 	if(strcmp(nm, ".") == 0){
-		if(dirstat(cur, &d) < 0)
+		if((d = dirstat(cur)) == nil)
 			return -1;
 		*q = d->qid;
 		free(d);
@@ -1310,7 +1310,7 @@ v9pstep(char *cur, char *nm, char **np, Qid *q)
 	if(v9pnameok(nm) == 0)
 		return -2;
 	*np = v9pjoin(cur, nm);
-	if(dirstat(*np, &d) < 0){
+	if((d = dirstat(*np)) == nil){
 		free(*np);
 		*np = nil;
 		return -1;
@@ -1363,7 +1363,7 @@ v9pattach(VIODev *v, VIOBuf *b, u16int tag)
 
 	vioqread(b, &fid, 4);
 	vioqread(b, &afid, 4);
-	if(dirstat(v->p9.root, &d) < 0){
+	if((d = dirstat(v->p9.root)) == nil){
 		v9pfail(b, tag);
 		return;
 	}
@@ -1498,7 +1498,7 @@ v9plopen(VIODev *v, VIOBuf *b, u16int tag)
 	}
 	mo = flags & 3;
 	if(mo == 3){
-		if(dirstat(f->path, &d) < 0){
+		if((d = dirstat(f->path)) == nil){
 			v9pfail(b, tag);
 			return;
 		}
@@ -1515,7 +1515,7 @@ v9plopen(VIODev *v, VIOBuf *b, u16int tag)
 			v9pfail(b, tag);
 			return;
 		}
-		if(dirfstat(fd, &d) < 0){
+		if((d = dirfstat(fd)) == nil){
 			close(fd);
 			v9pfail(b, tag);
 			return;
@@ -1730,7 +1730,7 @@ v9pgetattr(VIODev *v, VIOBuf *b, u16int tag)
 		v9rerr(b, tag, "EBADF", 9);
 		return;
 	}
-	if(dirstat(f->path, &d) < 0){
+	if((d = dirstat(f->path)) == nil){
 		v9pfail(b, tag);
 		return;
 	}
@@ -1793,7 +1793,7 @@ v9psetattr(VIODev *v, VIOBuf *b, u16int tag)
 		v9rerr(b, tag, "EPERM", 1);
 		return;
 	}
-	if(dirstat(f->path, &d) < 0){
+	if((d = dirstat(f->path)) == nil){
 		v9pfail(b, tag);
 		return;
 	}
@@ -1885,7 +1885,7 @@ v9pmkdir(VIODev *v, VIOBuf *b, u16int tag)
 		return;
 	}
 	p = v9pjoin(f->path, nm);
-	if(dirstat(p, &d) >= 0){
+	if((d = dirstat(p)) != nil){
 		free(d);
 		free(p);
 		v9rerr(b, tag, "EEXIST", 17);
@@ -1897,7 +1897,7 @@ v9pmkdir(VIODev *v, VIOBuf *b, u16int tag)
 		v9pfail(b, tag);
 		return;
 	}
-	if(dirfstat(fd, &d) < 0){
+	if((d = dirfstat(fd)) == nil){
 		close(fd);
 		free(p);
 		v9pfail(b, tag);
@@ -1939,7 +1939,7 @@ v9plcreate(VIODev *v, VIOBuf *b, u16int tag)
 		return;
 	}
 	p = v9pjoin(f->path, nm);
-	if(dirstat(p, &d) >= 0){
+	if((d = dirstat(p)) != nil){
 		free(d);
 		free(p);
 		v9rerr(b, tag, "EEXIST", 17);
@@ -1956,7 +1956,7 @@ v9plcreate(VIODev *v, VIOBuf *b, u16int tag)
 		v9pfail(b, tag);
 		return;
 	}
-	if(dirfstat(fd, &d) < 0){
+	if((d = dirfstat(fd)) == nil){
 		close(fd);
 		free(p);
 		v9pfail(b, tag);
@@ -1999,7 +1999,7 @@ v9punlinkat(VIODev *v, VIOBuf *b, u16int tag)
 	}
 	p = v9pjoin(f->path, nm);
 	if((flags & V9PRMDDIR) == 0){
-		if(dirstat(p, &d) >= 0){
+		if((d = dirstat(p)) != nil){
 			if((d->qid.type & V9QTDIR) != 0){
 				free(d);
 				free(p);
@@ -2154,7 +2154,7 @@ mkvio9p(char *root)
 		werrstr("virtio 9p device already exists");
 		return -1;
 	}
-	if(dirstat(root, &dd) < 0)
+	if((dd = dirstat(root)) == nil)
 		return -1;
 	free(dd);
 	while((n = strlen(root)) > 1 && root[n-1] == '/')

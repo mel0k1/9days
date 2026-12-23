@@ -1,0 +1,52 @@
+.TH SHMFRAME 1
+.SH NAME
+shmframe \- feed test frames to the vmx shared memory framebuffer
+.SH SYNOPSIS
+.B shmframe
+[
+.B -w
+.I w
+]
+[
+.B -h
+.I h
+]
+.I segname offset
+.SH DESCRIPTION
+.I Shmframe
+attaches the shared segment that
+.IR vmx (1)
+keeps with
+.B -s
+and plays the guest for the shared memory frame protocol (see
+.IR vmx (1)):
+it writes the protocol header at
+.I offset
+and keeps drawing a moving checkerboard at about 30 frames a second, bumping the frame counter each time.
+.I Offset
+is the offset of the frame region inside the segment; with the default 64 MB of guest memory and
+.B -v shm
+it is 64 MB.
+The
+.B -w
+and
+.B -h
+options set the mode, 800x480 by default.
+Run it on the host while
+.EX
+        vmx -s 9days -w shm kernel
+.EE
+is up, for example with the default layout:
+.EX
+        shmframe 9days 0x4000000
+.EE
+The vmx window then shows the pattern, and the protocol
+.B ack
+word tracks the frames it consumed.
+.SH SOURCE
+.B /sys/src/cmd/shmframe.c
+.SH SEE ALSO
+.IR vmx (1),
+.IR segment (3)
+.SH BUGS
+It redraws every pixel of every frame.

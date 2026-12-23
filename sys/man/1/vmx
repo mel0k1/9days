@@ -19,6 +19,10 @@ vmx \- virtual PC
 .I com2
 ]
 [
+.B -s
+.I segname
+]
+[
 .B -n
 .I nic
 ]
@@ -64,6 +68,20 @@ argument.
 .B -D
 enables debug messages.
 .PP
+With
+.BR -s ,
+guest memory is allocated in a shared segment named
+.I segname
+(see
+.IR segment (3))
+that other host processes can attach with
+.IR segattach (2),
+and that outlives
+.IR vmx ;
+without the option a segment with a default name is used and it goes away when
+.I vmx
+exits.
+.PP
 If
 .B -v
 is specified, a graphics device, PS/2 keyboard and mouse are simulated.
@@ -89,6 +107,10 @@ Simulate a framebuffer at address \fIaddr\fR of the specified size and channel f
 Simulate a VESA-compatible PCI graphics adapter, initially in text mode.
 The guest can use VESA functions to switch the mode to one of those listed, which are assigned consecutive mode numbers starting with \fL0x120\fR.
 The first mode is indicated as the preferred mode of the monitor.
+.TP
+.B shm
+Run without VGA graphics.
+The guest feeds frames into the framebuffer at \fL0xf0000000\fR, which is 64 MB in size, through the frame protocol described below.
 .PP
 The
 .B -c
@@ -120,6 +142,53 @@ option adds a
 .I virtio
 block device (a hard disk)
 with the argument as a disk image.
+.SS "Shared memory frame protocol"
+.PP
+With
+.B -v shm
+the guest owns the display: it writes a small header, the pixel data and a frame counter into the frame region, and
+.I vmx
+shows whatever arrives.
+The region starts with a 64 byte header of little-endian 32 bit words.
+.IP \fLmagic\fR
+0x46534439, read as the characters
+.L "9DSF" .
+.IP \fLversion\fR
+Protocol version, currently 1.
+.IP \fLflags\fR
+Bit 0 is set by the guest once the header and the pixel data are ready.
+.IP \fLformat\fR
+0: 32 bits per pixel, in memory order blue, green, red, unused; \fLx8r8g8b8\fR in the notation of
+.IR image (6).
+.IP \fLw\fR
+Width in pixels.
+.IP \fLh\fR
+Height in pixels.
+.IP \fLstride\fR
+Bytes per row; a multiple of 4, at least \fIw\fL*\fR4.
+.IP \fLfboff\fR
+Offset of the pixel data from the start of the region; at least 64.
+.IP \fLseq\fR
+Frame counter, incremented by one by the guest after each finished frame.
+.IP \fLack\fR
+Written by the host with the counter of the last frame it consumed.
+.IP \fLrsv\fR
+Six words reserved for future use.
+.PP
+The guest fills in the header, draws the frame and stores
+.B seq
+last; on x86 plain stores are seen in order, so no barriers are needed.
+The host polls the header, redraws when
+.B seq
+changed or the mode differs from the previous one, and stores the consumed counter to
+.BR ack .
+A mode switch works the same way: rewrite the header fields, then bump
+.BR seq .
+.PP
+Together with
+.BR -s ,
+the frame region is visible to any process attaching the segment, so frames can also be fed from the host with
+.IR shmframe (1).
 .SS "Multiboot kernels"
 .PP
 If the specified kernel complies with the Multiboot specification, then \fIargs\fR is concatenated with spaces and passed as the \fIcmdline\fR; the \fL-m\fR modules are passed as boot modules.
@@ -141,6 +210,8 @@ The first boot module is passed as the \fIinitrd\fR; any further boot modules ar
 .B /sys/src/cmd/vmx
 .SH SEE ALSO
 .IR vmx (3),
+.IR segment (3),
+.IR shmframe (1),
 .IR cpuid (8)
 .SH BUGS
 .I Vmx
@@ -149,6 +220,8 @@ can and will crash your kernel.
 Currently only one core is supported.
 .PP
 The Linux \fLvga=\fR option is not supported, as well as many of the OpenBSD boot variables.
+.PP
+With \fB-v shm\fR the window keeps the size of the initial 800x480 mode; guest modes larger than the window are cropped.
 .SH HISTORY
 .I Vmx
 first appeared in 9front (June, 2017).

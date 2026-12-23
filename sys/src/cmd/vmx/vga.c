@@ -18,6 +18,7 @@ VgaMode *curmode, *nextmode, *modes, **modeslast = &modes;
 int curhbytes, nexthbytes;
 int vesamode, maxw, maxh;
 int novga;
+int shmproto;
 
 VgaMode textmode = {
 	.w 640, .h 400, .no 3
@@ -30,6 +31,11 @@ Channel *kbdch, *mousech;
 u8int mousegrab;
 extern u8int mouseactive;
 static uchar *sfb;
+static uchar *shmbase;
+static u32int shmseq, shmfoff;
+static VgaMode shmmode = {
+	.w 800, .h 480, .hbytes 800*4, .sz 800*4*480, .chan XRGB32
+};
 
 typedef struct VGA VGA;
 struct VGA {
@@ -532,9 +538,9 @@ drawfb(int redraw)
 {
 	u32int *p, *q;
 	Rectangle upd;
-	int xb, y, hb;
+	int xb, y, hb, wb;
 	u32int v;
-	uchar *cp;
+	uchar *cp, *tb;
 	u32int *buf, *bp;
 
 	p = (u32int *) fb;
@@ -543,6 +549,7 @@ drawfb(int redraw)
 	xb = 0;
 	y = 0;
 	hb = curhbytes;
+	wb = chantodepth(curmode->chan) * curmode->w + 7 >> 3;
 	while(p < (u32int*)(fb + curmode->sz)){
 		if(*p != *q || redraw){
 			if(upd.min.y < 0) upd.min.y = y;
@@ -578,8 +585,14 @@ drawfb(int redraw)
 		loadimage(img, upd, (void *) buf, curmode->w * 4 * (upd.max.y - upd.min.y));
 		free(buf);
 		draw(screen, rectaddpt(upd, picr.min), img, nil, upd.min);
-	}else if(curmode->chan != screen->chan || !rectinrect(picr, screen->r)){
-		if(curmode->hbytes != hb){
+	}else if(wb != hb || curmode->chan != screen->chan || !rectinrect(picr, screen->r)){
+		if(wb != hb){
+			tb = emalloc((upd.max.y - upd.min.y) * wb);
+			for(y = upd.min.y; y < upd.max.y; y++)
+				memmove(tb + (y - upd.min.y) * wb, sfb + y * hb, wb);
+			loadimage(img, upd, tb, (upd.max.y - upd.min.y) * wb);
+			free(tb);
+		}else if(curmode->hbytes != hb){
 			for(y = upd.min.y; y < upd.max.y; y++)
 				loadimage(img, Rect(0, y, curmode->w, y+1), sfb + y * hb, curmode->hbytes);
 		}else
@@ -595,11 +608,55 @@ drawfb(int redraw)
 	flushimage(display, 1);
 }
 
+static int
+shmsync(void)
+{
+	u32int magic, version, flags, format, w, h, stride, fboff, seq;
+
+	magic = GET32(shmbase, FBHMAGIC);
+	version = GET32(shmbase, FBHVERSION);
+	flags = GET32(shmbase, FBHFLAGS);
+	if(magic != FBMAGIC || version != FBVERSION || (flags & FBACTIVE) == 0)
+		return 0;
+	format = GET32(shmbase, FBHFORMAT);
+	w = GET32(shmbase, FBHW);
+	h = GET32(shmbase, FBHH);
+	stride = GET32(shmbase, FBHSTRIDE);
+	fboff = GET32(shmbase, FBHFBOFF);
+	seq = GET32(shmbase, FBHSEQ);
+	if(format != FBFMTXRGB32 || w < 1 || w > 16384 || h < 1 || h > 16384)
+		return 0;
+	if(stride < w*4 || (stride & 3) != 0 || fboff < FBHDRSZ)
+		return 0;
+	if((uvlong) fboff + (uvlong) stride * h > fbsz)
+		return 0;
+	if(w != curmode->w || h != curmode->h || stride != curhbytes || fboff != shmfoff){
+		shmmode.w = w;
+		shmmode.h = h;
+		shmmode.hbytes = stride;
+		shmmode.sz = stride * h;
+		shmfoff = fboff;
+		shmseq = seq;
+		fb = shmbase + fboff;
+		return 2;
+	}
+	if(seq == shmseq)
+		return 0;
+	shmseq = seq;
+	return 1;
+}
+
+static void
+shmack(void)
+{
+	PUT32(shmbase, FBHACK, shmseq);
+}
+
 void
 drawproc(void *)
 {
 	ulong ul;
-	int event;
+	int event, f;
 	VgaMode *m;
 
 	threadsetname("draw");
@@ -617,6 +674,15 @@ drawproc(void *)
 			event |= 1;
 			curhbytes = nexthbytes;
 		}
+		f = 1;
+		if(shmproto){
+			f = shmsync();
+			if(f == 2){
+				event |= 1;
+				curhbytes = curmode->hbytes;
+				nexthbytes = curhbytes;
+			}
+		}
 		while(nbrecv(mc->resizec, &ul) > 0)
 			event |= 2;
 		if((event & 3) != 0){
@@ -624,10 +690,14 @@ drawproc(void *)
 				sysfatal("resize failed: %r");
 			screeninit((event & 2) != 0);
 		}
-		if(curmode == &textmode)
-			drawtext();
-		else
-			drawfb(event != 0);
+		if(f != 0){
+			if(curmode == &textmode)
+				drawtext();
+			else
+				drawfb(event != 0);
+			if(shmproto)
+				shmack();
+		}
 		event = 0;
 		qunlock(&vga);
 	}
@@ -707,6 +777,16 @@ vgafbparse(char *fbstring)
 		maxw = 640;
 		maxh = 400;
 		return;
+	}else if(strcmp(fbstring, "shm") == 0){
+		shmproto = 1;
+		fbsz = 64*1024*1024;
+		fbaddr = 0xf0000000;
+		curmode = &shmmode;
+		curhbytes = shmmode.hbytes;
+		maxw = shmmode.w;
+		maxh = shmmode.h;
+		novga = 1;
+		return;
 	}else if(strncmp(fbstring, "vesa:", 5) == 0){
 		vesamode = 1;
 		p = fbstring + 5;
@@ -769,6 +849,7 @@ vgainit(int new)
 		fb = gptr(fbaddr, fbsz);
 		if(fb == nil)
 			sysfatal("got nil ptr for framebuffer");
+		shmbase = fb;
 	}
 	snprint(buf, sizeof(buf), "-dx %d -dy %d", maxw+50, maxh+50);
 	if((new && newwindow(buf) < 0) || initdraw(nil, nil, "vmx") < 0)

@@ -121,6 +121,39 @@ struct VgaMode {
 	VgaMode *next;
 };
 
+typedef struct FBHdr FBHdr;
+struct FBHdr {
+	u32int magic;
+	u32int version;
+	u32int flags;
+	u32int format;
+	u32int w;
+	u32int h;
+	u32int stride;
+	u32int fboff;
+	u32int seq;
+	u32int ack;
+	u32int rsv[6];
+};
+
+enum {
+	FBMAGIC = 0x46534439,
+	FBVERSION = 1,
+	FBACTIVE = 1,
+	FBFMTXRGB32 = 0,
+	FBHDRSZ = 64,
+	FBHMAGIC = 0,
+	FBHVERSION = 4,
+	FBHFLAGS = 8,
+	FBHFORMAT = 12,
+	FBHW = 16,
+	FBHH = 20,
+	FBHSTRIDE = 24,
+	FBHFBOFF = 28,
+	FBHSEQ = 32,
+	FBHACK = 36,
+};
+
 extern uchar cmos[0x30];
 
 extern void (*kconfig)(void);

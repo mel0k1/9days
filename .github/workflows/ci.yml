@@ -1,0 +1,16 @@
+name: ci
+on: [push, pull_request]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: docs and branding
+        run: |
+          test -f README.md
+          test -f ROADMAP.md
+          ! grep -Eq 'TODO|FIXME|XXX' README.md ROADMAP.md
+          for f in sys/src/9/pc64/main.c sys/src/9/pc/main.c rc/bin/sysinfo rc/bin/termrc rc/bin/cpurc sys/lib/dist/mkfile; do
+            grep -q 9days "$f" || { echo "$f: 9days branding missing"; exit 1; }
+          done

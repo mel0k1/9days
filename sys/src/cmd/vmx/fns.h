@@ -36,6 +36,7 @@ u32int iowhine(int, u16int, u32int, int, void *);
 void elcr(u16int);
 int mkvionet(char *);
 int mkvioblk(char *);
+int mkvio9p(char *);
 int mkideblk(char *);
 char* rcflush(int);
 void i8042kick(void *);

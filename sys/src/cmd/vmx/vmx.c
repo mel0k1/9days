@@ -508,6 +508,7 @@ extern void pcibusmap(void);
 extern void cpuidinit(void);
 extern void vgafbparse(char *);
 extern void init9p(char *);
+extern int mkviosnd(char *);
 
 int cmdlinen;
 char **cmdlinev;
@@ -572,7 +573,7 @@ usage(void)
 	for(p = blanks; *p != 0; p++)
 		*p = ' ';
 	fprint(2, "usage: %s [ -M mem ] [ -c com1rd[,com1wr] ] [ -C com2rd[,com2r] ] [ -n nic ]\n", argv0);
-	fprint(2, "       %s [ -d blockfile ] [ -r rootdir ] [ -m module ] [ -v|-w vga ] [ -9 srv ] kernel [ args ... ]\n", blanks);
+	fprint(2, "       %s [ -d blockfile ] [ -r rootdir ] [ -a ] [ -m module ] [ -v|-w vga ] [ -9 srv ] kernel [ args ... ]\n", blanks);
 	threadexitsall("usage");
 }
 
@@ -637,6 +638,12 @@ threadmain(int argc, char **argv)
 		edev[edevn] = mkvio9p;
 		edevt[edevn] = "virtio 9p";
 		edevaux[edevn++] = strdup(EARGF(usage()));
+		break;
+	case 'a':
+		assert(edevn < nelem(edev));
+		edev[edevn] = mkviosnd;
+		edevt[edevn] = "virtio sound";
+		edevaux[edevn++] = nil;
 		break;
 	case 'D':
 		debug++;

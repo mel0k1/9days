@@ -37,7 +37,9 @@ void elcr(u16int);
 int mkvionet(char *);
 int mkvioblk(char *);
 int mkvio9p(char *);
+int mkviosnd(char *);
 int mkideblk(char *);
+Region *mkregion(u64int, u64int, int);
 char* rcflush(int);
 void i8042kick(void *);
 #define GET8(p,n) (*((u8int*)(p)+(n)))

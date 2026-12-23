@@ -149,6 +149,17 @@ option adds a
 .I virtio-9p
 device that serves the argument directory to the guest over 9P2000.L under the tag \fL9days\fR;
 it is how the Linux guest described below gets its root.
+.PP
+A
+.B -a
+option adds a
+.I virtio-sound
+device over the virtio 1.0 transport.
+Everything the guest plays is written to
+.IR audio (3);
+only 16 bit little endian stereo at 44.1 kHz is advertised, the native format of
+.IR audio (3),
+so nothing is converted on the way.
 .SS "Shared memory frame protocol"
 .PP
 With
@@ -263,6 +274,12 @@ argument is the directory the guest sees as
 The kernel keeps
 .B amdgpu
 as a module, loaded with its firmware from the root file system.
+For sound the kernel has the
+.B virtio-snd
+driver as a module too, and the guest is started with
+.B -a
+so playback reaches
+.IR audio (3).
 .SH SOURCE
 .B /sys/src/cmd/vmx
 .SH SEE ALSO

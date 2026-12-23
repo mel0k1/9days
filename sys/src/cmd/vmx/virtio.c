@@ -13,6 +13,7 @@ typedef struct VIOBuf VIOBuf;
 typedef struct VIONetDev VIONetDev;
 typedef struct VIOBlkDev VIOBlkDev;
 typedef struct VIO9pDev VIO9pDev;
+typedef struct VIOSndDev VIOSndDev;
 typedef struct V9pfid V9pfid;
 
 enum {
@@ -31,7 +32,7 @@ struct VIOBuf {
 	u64int addr;
 	u32int len;
 	u32int idx;
-	VIOBuf *next, *head;
+	VIOBuf *next, *head, *plink;
 	u32int rptr, wptr;
 };
 
@@ -41,7 +42,8 @@ struct VIOQueue {
 	VIODev *d;
 	u8int (*desc)[16], *avail, *used;
 	u16int size;
-	u32int addr;
+	u64int daddr, aaddr, uaddr;
+	u8int enable;
 	u16int availidx, usedidx;
 	void (*notify)(VIOQueue*);
 	int livebuf;
@@ -79,6 +81,14 @@ struct V9pfid {
 	V9pfid *next;
 };
 
+struct VIOSndDev {
+	uchar cfg[16];
+	QLock lock;
+	int audiofd;
+	int state;
+	VIOBuf *pend, **pendt;
+};
+
 struct VIO9pDev {
 	char *root;
 	uchar cfg[66];
@@ -89,7 +99,9 @@ struct VIO9pDev {
 
 struct VIODev {
 	PCIDev *pci;
-	u32int devfeat, guestfeat;
+	u64int devfeat, guestfeat;
+	u32int dfsel, gfsel;
+	uchar cc[64];
 	u16int qsel;
 	u8int devstat, isrstat;
 	VIOQueue *qu;
@@ -100,6 +112,7 @@ struct VIODev {
 		VIONetDev net;
 		VIOBlkDev blk;
 		VIO9pDev p9;
+		VIOSndDev snd;
 	};
 };
 
@@ -305,29 +318,34 @@ vioqrem(VIOBuf *b, int wr)
 }
 
 static void
-vioqaddrset(VIOQueue *q, u64int addr)
+vioqmap(VIOQueue *q)
 {
-	void *p;
-	int sz1, sz;
+	uchar *d, *a, *u;
 
-	addr <<= 12;
-	sz1 = -(-(18 * q->size + 4) & -4096);
-	sz = sz1 + (-(-(8 * q->size + 6) & -4096));
-	p = gptr(addr, sz);
-	if(p == nil)
-		vmerror("virtio device %#x: attempt to set queue to invalid address %#p", q->d->pci->bdf, (void *) addr);
-	qlock(q);
-	q->addr = addr;
-	if(p == nil){
+	d = gptr(q->daddr, 16 * (u64int)q->size);
+	a = gptr(q->aaddr, 2 * (u64int)q->size + 6);
+	u = gptr(q->uaddr, 8 * (u64int)q->size + 6);
+	if(d == nil || a == nil || u == nil){
+		vmerror("virtio device %#x: attempt to set queue to invalid address %#p", q->d->pci->bdf, (void *) q->daddr);
 		q->desc = nil;
 		q->avail = nil;
 		q->used = nil;
 	}else{
-		q->desc = p;
-		q->avail = (u8int*)p + 16 * q->size;
-		q->used = (u8int*)p + sz1;
-		rwakeupall(q);
+		q->desc = (u8int(*)[16]) d;
+		q->avail = a;
+		q->used = u;
 	}
+	rwakeupall(q);
+}
+
+static void
+vioqaddrset(VIOQueue *q, u32int pfn)
+{
+	qlock(q);
+	q->daddr = (u64int)pfn << 12;
+	q->aaddr = q->daddr + 16 * (u64int)q->size;
+	q->uaddr = q->daddr + (-(-(18 * (u64int)q->size + 4) & -4096));
+	vioqmap(q);
 	qunlock(q);
 }
 
@@ -337,7 +355,10 @@ vioqreset(VIOQueue *q)
 	q->desc = nil;
 	q->avail = nil;
 	q->used = nil;
-	q->addr = 0;
+	q->daddr = 0;
+	q->aaddr = 0;
+	q->uaddr = 0;
+	q->enable = 0;
 	q->availidx = 0;
 	q->usedidx = 0;
 }
@@ -352,6 +373,9 @@ viodevstatset(VIODev *v, u32int val)
 		if(v->reset != nil)
 			v->reset(v);
 		v->guestfeat = 0;
+		v->dfsel = 0;
+		v->gfsel = 0;
+		memset(v->cc, 0, sizeof(v->cc));
 		vioirq(v, 0);
 		for(i = 0; i < v->nqu; i++){
 			qlock(&v->qu[i]);
@@ -382,7 +406,7 @@ vioio(int isin, u16int port, u32int val, int sz, void *vp)
 	case 0x12: viodevstatset(v, val); return 0;
 	case 0x10000: return v->devfeat;
 	case 0x10004: return v->guestfeat;
-	case 0x10008: return v->qsel >= v->nqu ? 0 : v->qu[v->qsel].addr;
+	case 0x10008: return v->qsel >= v->nqu ? 0 : (u32int)v->qu[v->qsel].daddr;
 	case 0x1000c: return v->qsel >= v->nqu ? 0 : v->qu[v->qsel].size;
 	case 0x1000e: return v->qsel;
 	case 0x10010: return 0;
@@ -393,6 +417,195 @@ vioio(int isin, u16int port, u32int val, int sz, void *vp)
 		return v->io(isin, port - 20, val, sz, v);
 	snprint(whinebuf, sizeof(whinebuf), "virtio device %6x", v->pci->bdf);
 	return iowhine(isin, port, val, sz, whinebuf);
+}
+
+enum {
+	VCOMMON = 0,
+	VISR = 0x1000,
+	VDEVCFG = 0x2000,
+	VNOTIFY = 0x3000,
+	VBARSZ = 0x4000,
+};
+
+static u8int
+vicfgr(VIODev *v, u16int o)
+{
+	VIOQueue *q;
+
+	q = v->qsel < v->nqu ? &v->qu[v->qsel] : nil;
+	switch(o){
+	case 0x04: case 0x05: case 0x06: case 0x07:
+		return v->devfeat >> 32 * (v->dfsel & 1) + 8 * (o - 0x04);
+	case 0x0c: case 0x0d: case 0x0e: case 0x0f:
+		return v->guestfeat >> 32 * (v->gfsel & 1) + 8 * (o - 0x0c);
+	case 0x12: return v->nqu;
+	case 0x13: return v->nqu >> 8;
+	case 0x14: return v->devstat;
+	case 0x15: return 0;
+	case 0x18: return q != nil ? q->size : 0;
+	case 0x19: return 0;
+	case 0x1c: return q != nil ? q->enable : 0;
+	case 0x1d: return 0;
+	}
+	return o < sizeof(v->cc) ? v->cc[o] : 0;
+}
+
+static void
+vicfgw(VIODev *v, u16int o, u8int b)
+{
+	VIOQueue *q;
+
+	if(o >= sizeof(v->cc))
+		return;
+	v->cc[o] = b;
+	q = v->qsel < v->nqu ? &v->qu[v->qsel] : nil;
+	switch(o){
+	case 0x03:
+		v->dfsel = GET32(v->cc, 0);
+		break;
+	case 0x0b:
+		v->gfsel = GET32(v->cc, 0x08);
+		break;
+	case 0x0f:
+		v->guestfeat = v->guestfeat & ~(0xffffffffULL << 32 * (v->gfsel & 1)) | (u64int)GET32(v->cc, 0x0c) << 32 * (v->gfsel & 1);
+		break;
+	case 0x14:
+		viodevstatset(v, v->cc[0x14]);
+		break;
+	case 0x17:
+		v->qsel = GET16(v->cc, 0x16);
+		break;
+	case 0x1d:
+		if(q == nil) break;
+		qlock(q);
+		if(GET16(v->cc, 0x1c) == 1){
+			if(!q->enable){
+				q->enable = 1;
+				vioqmap(q);
+			}
+		}else
+			q->enable = 0;
+		qunlock(q);
+		break;
+	case 0x37:
+		if(q != nil && q->enable){
+			qlock(q);
+			vioqmap(q);
+			qunlock(q);
+		}
+		break;
+	case 0x3b:
+		if(q != nil && (GET16(v->cc, 0x3a) & 1) != 0){
+			q->enable = 0;
+			qlock(q);
+			vioqreset(q);
+			qunlock(q);
+			PUT16(v->cc, 0x3a, 0);
+		}
+		break;
+	}
+}
+
+u32int
+viomodio(int isin, u16int port, u32int val, int sz, void *vp)
+{
+	VIODev *v;
+	u32int rc;
+	int i;
+
+	v = vp;
+	if(port >= VDEVCFG){
+		if(port < VNOTIFY){
+			if(isin)
+				return v->io == nil ? 0 : v->io(1, port - VDEVCFG, 0, sz, v);
+			if(v->io != nil)
+				v->io(0, port - VDEVCFG, val, sz, v);
+			return 0;
+		}
+		if(isin || sz != 2)
+			return 0;
+		i = (port - VNOTIFY) >> 2;
+		if(i < v->nqu)
+			v->qu[i].notify(&v->qu[i]);
+		return 0;
+	}
+	if(port >= VISR){
+		if(!isin)
+			return 0;
+		rc = v->isrstat;
+		vioirq(v, 0);
+		return rc;
+	}
+	if(port >= sizeof(v->cc))
+		return 0;
+	if(isin){
+		rc = 0;
+		for(i = 0; i < sz; i++)
+			rc |= vicfgr(v, port + i) << 8 * i;
+		return rc;
+	}
+	for(i = 0; i < sz; i++)
+		vicfgw(v, port + i, val >> 8 * i);
+	return 0;
+}
+
+static u32int
+viocapcom(PCICap *c, u8int o)
+{
+	switch(o){
+	case 0: return 0x09 | 16<<16 | 1<<24;
+	case 8: return VCOMMON;
+	case 12: return 64;
+	}
+	return 0;
+}
+
+static u32int
+viocapisr(PCICap *c, u8int o)
+{
+	switch(o){
+	case 0: return 0x09 | 16<<16 | 3<<24;
+	case 8: return VISR;
+	case 12: return 2;
+	}
+	return 0;
+}
+
+static u32int
+viocapnot(PCICap *c, u8int o)
+{
+	switch(o){
+	case 0: return 0x09 | 20<<16 | 2<<24;
+	case 8: return VNOTIFY;
+	case 12: return 16;
+	case 16: return 4;
+	}
+	return 0;
+}
+
+static u32int
+viocapdev(PCICap *c, u8int o)
+{
+	switch(o){
+	case 0: return 0x09 | 16<<16 | 4<<24;
+	case 8: return VDEVCFG;
+	case 12: return 16;
+	}
+	return 0;
+}
+
+static VIODev *
+mkviodevmem(u16int devid, u32int pciclass, u32int subid, int queues)
+{
+	VIODev *d;
+
+	d = emalloc(sizeof(VIODev));
+	d->pci = mkpcidev(allocbdf(), devid << 16 | 0x1AF4, pciclass << 8, 1);
+	d->pci->subid = subid << 16;
+	mkpcibar(d->pci, BARMEM32, 0, VBARSZ, viomodio, d);
+	d->qu = emalloc(queues * sizeof(VIOQueue));
+	d->allocqu = queues;
+	return d;
 }
 
 VIODev *
@@ -1959,5 +2172,304 @@ mkvio9p(char *root)
 	memmove(d->p9.cfg + 2, v9ptag, n);
 	inst = d;
 	proccreate(v9pproc, d, 16384);
+	return 0;
+}
+
+enum {
+	VSNDS_OK = 0x8000,
+	VSNDS_BAD,
+	VSNDS_NOTSUPP,
+	VSNDS_IOERR,
+
+	VSNDJACKS = 0,
+	VSNDSTREAMS = 1,
+	VSNDCHMAPS = 0,
+
+	VSNDPCM_INFO = 0x0100,
+	VSNDPCM_SETPARAMS,
+	VSNDPCM_PREPARE,
+	VSNDPCM_RELEASE,
+	VSNDPCM_START,
+	VSNDPCM_STOP,
+
+	VSNDFMT_S16 = 5,
+	VSNDRATE_44100 = 6,
+
+	VSNDIDLE = 0,
+	VSNDREADY = 1,
+	VSNDRUNNING = 2,
+};
+
+static u32int
+vsndio(int isin, u16int port, u32int val, int sz, VIODev *v)
+{
+	u32int rc;
+	int i;
+
+	if(!isin)
+		return iowhine(isin, port, val, sz, "virtio sound");
+	rc = 0;
+	for(i = 0; i < sz; i++)
+		if(port + i < sizeof(v->snd.cfg))
+			rc |= v->snd.cfg[port + i] << 8 * i;
+	return rc;
+}
+
+static void
+vsndplay(VIOSndDev *s, VIOBuf *b)
+{
+	u32int sid;
+	uchar st[8];
+	ulong n, w, rc;
+	void *p;
+
+	vioqread(b, &sid, 4);
+	n = vioqrem(b, 0);
+	if(sid != 0 || n == 0){
+		PUT32(st, 0, VSNDS_BAD);
+		PUT32(st, 4, 0);
+		vioqwrite(b, st, 8);
+		vioputbuf(b);
+		return;
+	}
+	p = emalloc(n);
+	n = vioqread(b, p, n);
+	if(s->audiofd >= 0){
+		w = 0;
+		while(w < n){
+			rc = write(s->audiofd, (u8int*)p + w, n - w);
+			if(rc <= 0)
+				break;
+			w += rc;
+		}
+	}
+	free(p);
+	PUT32(st, 0, VSNDS_OK);
+	PUT32(st, 4, 0);
+	vioqwrite(b, st, 8);
+	vioputbuf(b);
+}
+
+static void
+vsnddrain(VIOSndDev *s)
+{
+	VIOBuf *b;
+
+	while((b = s->pend) != nil){
+		s->pend = b->plink;
+		if(s->pend == nil)
+			s->pendt = &s->pend;
+		vsndplay(s, b);
+	}
+}
+
+static void
+vsndctl(VIODev *v, VIOBuf *b)
+{
+	VIOSndDev *s;
+	uchar rbuf[40];
+	u32int code, st, sid, bid, cnt, isz, bsz, pby, feat;
+
+	s = &v->snd;
+	vioqread(b, &code, 4);
+	st = VSNDS_OK;
+	switch(code){
+	case VSNDPCM_INFO:
+		vioqread(b, &bid, 4);
+		vioqread(b, &cnt, 4);
+		vioqread(b, &isz, 4);
+		if(cnt > VSNDSTREAMS || bid > VSNDSTREAMS || bid + cnt > VSNDSTREAMS || isz < 32 || isz > sizeof(rbuf)){
+			st = VSNDS_BAD;
+			break;
+		}
+		PUT32(rbuf, 0, VSNDS_OK);
+		vioqwrite(b, rbuf, 4);
+		while(cnt-- > 0){
+			memset(rbuf, 0, sizeof(rbuf));
+			PUT64(rbuf, 8, 1ULL << VSNDFMT_S16);
+			PUT64(rbuf, 16, 1ULL << VSNDRATE_44100);
+			PUT8(rbuf, 24, 0);
+			PUT8(rbuf, 25, 2);
+			PUT8(rbuf, 26, 2);
+			vioqwrite(b, rbuf, isz);
+		}
+		return;
+	case VSNDPCM_SETPARAMS:
+		vioqread(b, &sid, 4);
+		vioqread(b, &bsz, 4);
+		vioqread(b, &pby, 4);
+		vioqread(b, &feat, 4);
+		vioqread(b, rbuf, 4);
+		qlock(&s->lock);
+		if(sid != 0 || bsz == 0 || pby == 0 || pby > bsz || rbuf[0] != 2 || rbuf[1] != VSNDFMT_S16 || rbuf[2] != VSNDRATE_44100)
+			st = VSNDS_NOTSUPP;
+		else
+			s->state = VSNDREADY;
+		qunlock(&s->lock);
+		break;
+	case VSNDPCM_PREPARE:
+		vioqread(b, &sid, 4);
+		qlock(&s->lock);
+		if(sid != 0 || s->state == VSNDIDLE)
+			st = VSNDS_BAD;
+		else
+			s->state = VSNDREADY;
+		qunlock(&s->lock);
+		break;
+	case VSNDPCM_START:
+		vioqread(b, &sid, 4);
+		qlock(&s->lock);
+		if(sid != 0 || s->state != VSNDREADY){
+			st = VSNDS_BAD;
+			qunlock(&s->lock);
+			break;
+		}
+		if(s->audiofd < 0){
+			s->audiofd = open("/dev/audio", OWRITE);
+			if(s->audiofd < 0){
+				qunlock(&s->lock);
+				st = VSNDS_IOERR;
+				break;
+			}
+		}
+		s->state = VSNDRUNNING;
+		vsnddrain(s);
+		qunlock(&s->lock);
+		break;
+	case VSNDPCM_STOP:
+		vioqread(b, &sid, 4);
+		qlock(&s->lock);
+		if(sid != 0 || s->state != VSNDRUNNING)
+			st = VSNDS_BAD;
+		else{
+			s->state = VSNDREADY;
+			vsnddrain(s);
+		}
+		qunlock(&s->lock);
+		break;
+	case VSNDPCM_RELEASE:
+		vioqread(b, &sid, 4);
+		qlock(&s->lock);
+		if(sid != 0){
+			st = VSNDS_BAD;
+			qunlock(&s->lock);
+			break;
+		}
+		s->state = VSNDIDLE;
+		vsnddrain(s);
+		qunlock(&s->lock);
+		if(s->audiofd >= 0){
+			close(s->audiofd);
+			s->audiofd = -1;
+		}
+		break;
+	default:
+		st = VSNDS_NOTSUPP;
+	}
+	PUT32(rbuf, 0, st);
+	vioqwrite(b, rbuf, 4);
+}
+
+static void
+vsndreset(VIODev *v)
+{
+	VIOSndDev *s;
+
+	s = &v->snd;
+	qlock(&s->lock);
+	s->state = VSNDIDLE;
+	vsnddrain(s);
+	qunlock(&s->lock);
+	if(s->audiofd >= 0){
+		close(s->audiofd);
+		s->audiofd = -1;
+	}
+}
+
+static void
+vsndctlproc(void *vp)
+{
+	VIODev *v;
+	VIOQueue *q;
+	VIOBuf *b;
+
+	threadsetname("viosndctl");
+	v = vp;
+	q = &v->qu[0];
+	for(;;){
+		b = viogetbuf(q, 1);
+		if(b == nil){
+			vmerror("viosndctl: viogetbuf: %r");
+			threadexits("viosndctl: viogetbuf: %r");
+		}
+		vsndctl(v, b);
+		vioputbuf(b);
+	}
+}
+
+static void
+vsndtxproc(void *vp)
+{
+	VIODev *v;
+	VIOSndDev *s;
+	VIOQueue *q;
+	VIOBuf *b;
+
+	threadsetname("viosndtx");
+	v = vp;
+	s = &v->snd;
+	q = &v->qu[2];
+	for(;;){
+		b = viogetbuf(q, 1);
+		if(b == nil){
+			vmerror("viosndtx: viogetbuf: %r");
+			threadexits("viosndtx: viogetbuf: %r");
+		}
+		qlock(&s->lock);
+		if(s->state == VSNDRUNNING)
+			vsndplay(s, b);
+		else{
+			b->plink = nil;
+			*s->pendt = b;
+			s->pendt = &b->plink;
+		}
+		qunlock(&s->lock);
+	}
+}
+
+int
+mkviosnd(char *unused)
+{
+	static VIODev *inst;
+	VIODev *d;
+
+	USED(unused);
+	if(inst != nil){
+		werrstr("virtio sound device already exists");
+		return -1;
+	}
+	d = mkviodevmem(0x1059, 0x040100, 25, 4);
+	d->devfeat = 1ULL << 32;
+	d->io = vsndio;
+	d->reset = vsndreset;
+	PUT32(d->snd.cfg, 0, VSNDJACKS);
+	PUT32(d->snd.cfg, 4, VSNDSTREAMS);
+	PUT32(d->snd.cfg, 8, VSNDCHMAPS);
+	PUT32(d->snd.cfg, 12, 0);
+	d->snd.audiofd = -1;
+	d->snd.state = VSNDIDLE;
+	d->snd.pend = nil;
+	d->snd.pendt = &d->snd.pend;
+	mkvioqueue(d, 32, viowakeup);
+	mkvioqueue(d, 32, viowakeup);
+	mkvioqueue(d, 256, viowakeup);
+	mkvioqueue(d, 32, viowakeup);
+	mkpcicap(d->pci, 16, viocapcom, nil);
+	mkpcicap(d->pci, 16, viocapisr, nil);
+	mkpcicap(d->pci, 20, viocapnot, nil);
+	mkpcicap(d->pci, 16, viocapdev, nil);
+	inst = d;
+	proccreate(vsndctlproc, d, 16384);
+	proccreate(vsndtxproc, d, 16384);
 	return 0;
 }

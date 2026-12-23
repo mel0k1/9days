@@ -71,10 +71,74 @@ mkpcibar(PCIDev *d, u8int t, u32int a, u32int l, void *fn, void *aux)
 	b->busnext = b;
 	b->busprev = b;
 	b->d = d;
-	if((b->type & 1) != 0)
-		b->io = fn;
+	b->io = fn;
 	b->aux = aux;
 	return b;
+}
+
+enum {
+	PCIMMEM = 0xf4000000ULL,
+	PCIMMEMEND = 0xff000000ULL,
+};
+
+static void updatebar(PCIBar *);
+
+static int
+pcimemio(uintptr pa, void *val, int sz, int iswrite)
+{
+	PCIBar *b;
+	u64int v;
+	u16int o;
+
+	for(b = membars.busnext; b != &membars; b = b->busnext)
+		if(b->io != nil && pa >= b->addr && pa < b->addr + b->length)
+			break;
+	if(b == &membars){
+		if(!iswrite)
+			memset(val, 0, sz);
+		return 0;
+	}
+	o = pa - b->addr;
+	if(iswrite){
+		if(sz == 8){
+			b->io(0, o, GET32(val, 0), 4, b->aux);
+			b->io(0, o + 4, GET32(val, 4), 4, b->aux);
+			return 0;
+		}
+		b->io(0, o, GET32(val, 0), sz, b->aux);
+		return 0;
+	}
+	if(sz == 8){
+		v = b->io(1, o, 0, 4, b->aux) | (u64int)b->io(1, o + 4, 0, 4, b->aux) << 32;
+		PUT64(val, 0, v);
+		return 0;
+	}
+	PUT32(val, 0, b->io(1, o, 0, sz, b->aux));
+	return 0;
+}
+
+static int
+pcimapmem(PCIBar *b)
+{
+	static u64int cur;
+	Region *r, *s;
+	u64int a, e;
+
+	if(cur == 0)
+		cur = PCIMMEMEND;
+	a = cur - b->length & ~0xfffull;
+	e = a + b->length;
+	if(a < PCIMMEM)
+		return -1;
+	for(s = mmap; s != nil && s->start < e; s = s->next)
+		if(s->end > a)
+			return -1;
+	cur = a;
+	b->addr = a;
+	r = mkregion(a, e, REGRES|REGRWX);
+	r->mmio = pcimemio;
+	updatebar(b);
+	return 0;
 }
 
 static void
@@ -289,7 +353,8 @@ pcibusmap(void)
 			if(b->length == 0 || b->addr != 0)
 				continue;
 			if((b->type & 1) == 0){
-				vmerror("pci device %.6ux: memory bars unsupported", d->bdf);
+				if(pcimapmem(b) < 0)
+					vmerror("pci device %.6ux: no room for memory BAR%d (len=%d)", d->bdf, (int)(b - d->bar), b->length);
 				continue;
 			}
 			if(iop + b->length >= 0x10000){

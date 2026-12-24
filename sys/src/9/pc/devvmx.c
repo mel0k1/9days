@@ -237,6 +237,7 @@ struct VmMem {
 
 struct VmxMach {
 	char vmxon[4096]; /* has to be at the start for alignment */
+	char hsave[4096]; /* per-CPU VMRUN host save area, page-aligned right after vmxon */
 	QLock;
 	int vms;
 	Vmx *active;
@@ -345,7 +346,7 @@ vmxprocrestore(Proc *p)
 }
 
 static int gotsvm;
-static uchar *svmiopm, *svmsrpm, *svmhsave;
+static uchar *svmiopm, *svmsrpm;
 static u64int svmcsread(u32int);
 static int svmcswrite(u32int, u64int);
 static int svmdetect(void);
@@ -2536,11 +2537,10 @@ svmenable(void)
 	rdmsr(MSR_EFER, &efer);
 	if((efer & EFERSVME) == 0)
 		wrmsr(MSR_EFER, efer | EFERSVME);
-	/* one host save page for the whole system; two vCPUs running on
-	 * different cores at the same time would clash on it */
-	rdmsr(MSR_VM_HSAVE_PA, &efer);
-	if(efer == 0 && svmhsave != nil)
-		wrmsr(MSR_VM_HSAVE_PA, PADDR(svmhsave));
+	/* one host save page per core, pointed at by MSR VM_HSAVE_PA; the
+	 * write happens on every run so a proc that migrated between cores
+	 * since the last VMRUN still finds its MSR set */
+	wrmsr(MSR_VM_HSAVE_PA, PADDR(vmxmach->hsave));
 }
 
 /* read and write VMCB fields of arbitrary width (the layout is byte
@@ -2722,7 +2722,6 @@ svmprocinit(Vmx *v)
 	if(svmiopm == nil){
 		svmiopm = mallocalign(16384, BY2PG, 0, 0);
 		svmsrpm = mallocalign(8192, BY2PG, 0, 0);
-		svmhsave = mallocalign(BY2PG, BY2PG, 0, 0);
 	}
 	svmput64(v, VMCB_IOPM, PADDR(svmiopm));
 	svmput64(v, VMCB_MSRPM, PADDR(svmsrpm));

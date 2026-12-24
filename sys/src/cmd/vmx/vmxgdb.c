@@ -200,7 +200,7 @@ memread(char *p)
 }
 
 void
-main(int, char **)
+threadmain(int, char **)
 {
 	char *p, *msg;
 

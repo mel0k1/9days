@@ -1,1 +1,7 @@
 toolchain/
+*.6
+core
+runebreakdata
+runeistypedata
+runenormdata
+runetotypedata

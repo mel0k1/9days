@@ -302,22 +302,25 @@ VMOBJS='vmx ksetup exith io ide vga pci virtio vesa 9p x86 nanosec'
 		$R/sys/src/libsec/port/tsmemcmp.6 `ls $R/sys/src/libsec/amd64/*.6`; do
 		LIBOBJS="$LIBOBJS $f"
 	done
-	6l -l -o 6.vmx $OBJS $LIBOBJS || exit 1
-	# vmxgdb pulls thread-dependent members (lib9p/libkbd) whose definitions
-	# live in libthread's main.6; without archive member pulling that would
-	# collide with vmxgdb's own main(). Link best-effort and warn.
+	6l -l -o "$B/6.vmx" $OBJS $LIBOBJS || exit 1
+	# vmxgdb is a threaded program: it defines threadmain, and libthread's
+	# main.6 glue (main -> mainlauncher -> threadmain) plus the _sched*
+	# process helpers in main.c provide the rest, so it links against the
+	# same flat object set as 6.vmx
 	printf 'int mainstacksize = 8192;\n' > "$B/build/gdbstub.c"
 	(cd "$B/build" && 6c $CFLAGS $INC gdbstub.c)
 	DBG="$DBG $B/build/gdbstub.6"
-	6l -l -o 6.vmxgdb vmxgdb.6 $DBG || true
-	if [ -f 6.vmxgdb ]; then
-		cp 6.vmx 6.vmxgdb "$B/"
+	6l -l -o "$B/6.vmxgdb" vmxgdb.6 $DBG $LIBOBJS || exit 1
+	if [ -f "$B/6.vmxgdb" ]; then
+		echo '* vmxgdb linked'
 	else
-		echo '* note: 6.vmxgdb not linked (needs plan9 ar); 6.vmx is complete'
+		echo '* note: 6.vmxgdb not linked; 6.vmx is complete'
 		cp 6.vmx "$B/"
 	fi )
 
 find "$R/sys/src/cmd/vmx" "$R/sys/src/libc" "$R/sys/src/libthread" \
 	"$R/sys/src/libdraw" "$R/sys/src/libip" "$R/sys/src/libsec" \
-	"$R/sys/src/9/pc" -name '*.6' -delete
+	"$R/sys/src/lib9p" "$R/sys/src/libauth" "$R/sys/src/libbio" \
+	"$R/sys/src/libmach" "$R/sys/src/9/pc" \
+	\( -name '*.6' -o -name core -o -name 'rune*data' \) -delete
 echo '* done: ' "$B/6.vmx" "$B/6.vmxgdb"

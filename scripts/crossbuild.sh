@@ -330,9 +330,13 @@ VMOBJS='vmx ksetup exith io ide vga pci virtio vesa 9p x86 apic ioapic nanosec'
 		cp 6.vmx "$B/"
 	fi )
 
+# object files stay behind when KEEPOBJ is set, for kernelbuild.sh to link
+# against
+if [ -z "$KEEPOBJ" ]; then
 find "$R/sys/src/cmd/vmx" "$R/sys/src/libc" "$R/sys/src/libthread" \
 	"$R/sys/src/libdraw" "$R/sys/src/libip" "$R/sys/src/libsec" \
 	"$R/sys/src/lib9p" "$R/sys/src/libauth" "$R/sys/src/libbio" \
 	"$R/sys/src/libmach" "$R/sys/src/9/pc" \
 	\( -name '*.6' -o -name core -o -name 'rune*data' \) -delete
+fi
 echo '* done: ' "$B/6.vmx" "$B/6.vmxgdb"

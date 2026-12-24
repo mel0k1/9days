@@ -1,0 +1,39 @@
+# qa64 - amd64 lab kernel: serial console, no disk drivers, root from the
+# embedded bootfs paq; the bootdir files are supplied by scripts/kernelbuild.sh
+dev
+	root
+	cons
+	swap
+	arch
+	pnp		pci
+	env
+	pipe
+	proc
+	mnt
+	srv
+	shr
+	dup
+	rtc
+	cap
+	segment
+	uart
+	vmx
+
+link
+
+misc
+	pci		pcipc
+	archgeneric	devkbd i8259 i8253
+	archacpi	mp apic squidboy ec hpet
+	archmp		mp apic squidboy
+	mtrr
+	uarti8250
+	uartisa
+
+port
+	int cpuserver = 0;
+
+bootdir
+	boot		boot
+	paqfs		paqfs
+	bootfs.paq	bootfs.paq

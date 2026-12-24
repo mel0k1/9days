@@ -1,0 +1,6 @@
+#!/bin/rc
+for(i in c P p e s t M d g r X)
+	bind -qa '#'^$i /dev
+bind -qa '#s' /srv
+cat '#r/rtc' >/dev/time >[2]/dev/null
+exec /amd64/init -t

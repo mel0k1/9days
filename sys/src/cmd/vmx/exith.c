@@ -425,14 +425,6 @@ dbgexc(ExitInfo *ei)
 }
 
 static void
-hlt(ExitInfo *ei)
-{
-	if(irqactive < 0)
-		state = VMHALT;
-	skipinstr(ei);
-}
-
-static void
 irqackhand(ExitInfo *ei)
 {
 	irqack(ei->qual);
@@ -466,7 +458,6 @@ struct ExitType {
 static ExitType etypes[] = {
 	{"io", iohandler},
 	{".cpuid", cpuid},
-	{".hlt", hlt},
 	{"eptfault", eptfault},
 	{"*ack", irqackhand},
 	{".rdmsr", rdwrmsr},
@@ -480,13 +471,12 @@ static ExitType etypes[] = {
 void
 processexit(char *msg)
 {
-	static char msgc[1024];
+	char msgc[1024];
 	char *f[32];
 	int nf;
 	ExitType *et;
 	int i;
 	ExitInfo ei;
-	extern int getexit;
 
 	strcpy(msgc, msg);
 	nf = tokenize(msgc, f, nelem(f));
@@ -511,7 +501,7 @@ processexit(char *msg)
 		else if(strcmp(f[i], "va") == 0)
 			ei.va = strtoull(f[i+1], nil, 0);
 	}
-	if(*f[0] == '*') getexit++;
+	if(*f[0] == '*') vcur->getexit++;
 	for(et = etypes; et < etypes + nelem(etypes); et++)
 		if(strcmp(et->name, f[0]) == 0){
 			et->f(&ei);
@@ -528,7 +518,7 @@ processexit(char *msg)
 	}
 	if(persist){
 		vmerror("unknown exit: %s", msg);
-		state = VMDEAD;
+		vcur->state = VMDEAD;
 	}else
 		sysfatal("unknown exit: %s", msg);
 }

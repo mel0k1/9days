@@ -50,18 +50,14 @@ apiclvtidx(u32int o)
 	return -1;
 }
 
-void
-reapicirqack(int vec)
+static void
+apicack(ReApic *a, int vec)
 {
-	ReApic *a;
 	int i, m;
 
-	a = &apic[0];
-	qlock(a);
-	if(vec < 0 || vec > 255){
-		qunlock(a);
+	if(vec < 0 || vec > 255)
 		return;
-	}
+	qlock(a);
 	if(a->serv == vec)
 		a->serv = -1;
 	a->isr[vec >> 5] &= ~(1 << (vec & 31));
@@ -70,6 +66,12 @@ reapicirqack(int vec)
 	if(vec >= 16 && vec < 256 && i >= 0 && i < 8)
 		a->irr[i] &= ~m;
 	qunlock(a);
+}
+
+void
+reapicirqack(int vec)
+{
+	apicack(&apic[vcur->no], vec);
 }
 
 static u32int
@@ -107,7 +109,7 @@ apicw(ReApic *a, u32int o, u32int v)
 	switch(o){
 	case RID: a->id = v >> 24; break;
 	case RTPR: a->tpr = v & 0xff; break;
-	case REOI: reapicirqack(a->serv); break;
+		case REOI: apicack(a, a->serv); break;
 	case RLDR: a->ldr = v; break;
 	case RDFR: a->dfr = v; break;
 	case RSPIV: a->spiv = v & 0x1ff; break;
@@ -129,7 +131,7 @@ apicmmio(uintptr pa, void *val, int sz, int iswrite)
 	ReApic *a;
 	u32int o, v;
 
-	a = &apic[0];
+	a = &apic[vcur->no];
 	if(a->x2)
 		return 0;
 	o = pa - a->base & ~3;
@@ -167,7 +169,7 @@ reapicmsr(int rd, u32int cx, uvlong val)
 	u32int o;
 	u64int base;
 
-	a = &apic[0];
+	a = &apic[vcur->no];
 	if(cx == 0x1b){
 		if(rd)
 			return a->base | (a->x2 ? 1<<10 : 0) | 1<<11;
@@ -175,7 +177,7 @@ reapicmsr(int rd, u32int cx, uvlong val)
 		a->x2 = (val >> 10 & 1) != 0;
 		if(a->x2)
 			a->base = 0;
-		else if(base != 0 && base != a->base && a->r != nil){
+		else if(a == apic && base != 0 && base != a->base && a->r != nil){
 			a->base = base;
 			a->r->start = base;
 			a->r->end = base + 0x1000;

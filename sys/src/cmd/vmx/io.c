@@ -204,8 +204,6 @@ picupdate(Pic *p)
 				return;
 			if(ctl("irq %d", n) < 0)
 				sysfatal("ctl: %r");
-			if(state == VMHALT)
-				state = VMRUNNING;
 			irqactive = n;
 		}else if(m == 0 && irqactive >= 0){
 			if(ctl("irq") < 0)

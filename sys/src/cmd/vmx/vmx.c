@@ -8,10 +8,13 @@
 char *segname;
 int segrclose;
 Region *mmap;
-int ctlfd, regsfd, mapfd, waitfd;
-Channel *waitch, *sleepch, *notifch;
+Channel *sleepch, *notifch;
 enum { MSEC = 1000*1000, MinSleep = MSEC, SleeperPoll = 2000*MSEC } ;
-int getexit, state, debug;
+int debug;
+Vcpu *vcpu[MAXVCPU];
+int nvcpu;
+Vcpu *vcur;
+QLock devl;
 typedef struct VmxNotif VmxNotif;
 struct VmxNotif {
 	void (*f)(void *);
@@ -53,9 +56,9 @@ ctl(char *fmt, ...)
 {
 	va_list va;
 	int rc;
-	
+
 	va_start(va, fmt);
-	rc = vfprint(ctlfd, fmt, va);
+	rc = vfprint(vcur->ctlfd, fmt, va);
 	va_end(va);
 	return rc;
 }
@@ -64,10 +67,10 @@ void
 modregion(Region *r)
 {
 	if(r->segname == nil){
-		if(fprint(mapfd, "--- wb %#ullx %#ullx\n", (uvlong)r->start, (uvlong)r->end) < 0)
+		if(fprint(vcpu[0]->mapfd, "--- wb %#ullx %#ullx\n", (uvlong)r->start, (uvlong)r->end) < 0)
 			vmerror("updating memory map: %r");
 	}else
-		if(fprint(mapfd, "%c%c%c wb %#ullx %#ullx %s %#ullx\n",
+		if(fprint(vcpu[0]->mapfd, "%c%c%c wb %#ullx %#ullx %s %#ullx\n",
 			(r->type & REGR) != 0 ? 'r' : '-',
 			(r->type & REGW) != 0 ? 'w' : '-',
 			(r->type & REGX) != 0 ? 'x' : '-',
@@ -75,104 +78,138 @@ modregion(Region *r)
 			vmerror("updating memory map: %r");
 }
 
+static Vcpu *
+openvcpu(char *name, int isclone)
+{
+	static char buf[128];
+	Vcpu *v;
+	int i, rc;
+
+	for(i = 0; i < MAXVCPU; i++)
+		if(vcpu[i] == nil)
+			break;
+	if(i == MAXVCPU)
+		sysfatal("too many vcpus");
+	v = emalloc(sizeof(Vcpu));
+	v->no = i;
+	v->state = VMRUNNING;
+	if(isclone){
+		v->ctlfd = open("#X/clone", ORDWR|ORCLOSE);
+		if(v->ctlfd < 0) sysfatal("open: %r");
+		rc = read(v->ctlfd, name, 127);
+		if(rc < 0) sysfatal("read: %r");
+		name[rc] = 0;
+	}
+	snprint(v->name, sizeof(v->name), "%s", name);
+	if(!isclone){
+		snprint(buf, sizeof(buf), "#X/%s/ctl", name);
+		v->ctlfd = open(buf, ORDWR|ORCLOSE);
+		if(v->ctlfd < 0) sysfatal("open: %r");
+	}
+	snprint(buf, sizeof(buf), "#X/%s/regs", name);
+	v->regsfd = open(buf, ORDWR);
+	if(v->regsfd < 0) sysfatal("open: %r");
+	snprint(buf, sizeof(buf), "#X/%s/wait", name);
+	v->waitfd = open(buf, OREAD);
+	if(v->waitfd < 0) sysfatal("open: %r");
+	if(i == 0){
+		snprint(buf, sizeof(buf), "#X/%s/map", name);
+		v->mapfd = open(buf, OWRITE|OTRUNC);
+		if(v->mapfd < 0) sysfatal("open: %r");
+	}
+	vcpu[i] = v;
+	if(i >= nvcpu)
+		nvcpu = i + 1;
+	return v;
+}
+
 static void
 vmxsetup(void)
 {
-	static char buf[128];
 	static char name[128];
-	int rc;
-	
-	ctlfd = open("#X/clone", ORDWR|ORCLOSE);
-	if(ctlfd < 0) sysfatal("open: %r");
-	rc = read(ctlfd, name, sizeof(name) - 1);
-	if(rc < 0) sysfatal("read: %r");
-	name[rc] = 0;
+
+	openvcpu(name, 1);
 	if(segname == nil){
 		segname = smprint("vm.%s", name);
 		segrclose = ORCLOSE;
 	}
-	
-	snprint(buf, sizeof(buf), "#X/%s/regs", name);
-	regsfd = open(buf, ORDWR);
-	if(regsfd < 0) sysfatal("open: %r");
-	
-	snprint(buf, sizeof(buf), "#X/%s/map", name);
-	mapfd = open(buf, OWRITE|OTRUNC);
-	if(mapfd < 0) sysfatal("open: %r");
-	
-	snprint(buf, sizeof(buf), "#X/%s/wait", name);
-	waitfd = open(buf, OREAD);
-	if(waitfd < 0) sysfatal("open: %r");
 }
 
-enum { RCENT = 256 };
-static char *rcname[RCENT];
-static uvlong rcval[RCENT];
-static uvlong rcvalid[(RCENT+63)/64], rcdirty[(RCENT+63)/64];
+static void
+spawnvcpus(int n)
+{
+	Dir *d;
+	char buf[64];
+	int dfd, nd, i, j, k, got, have[MAXVCPU];
+
+	for(k = 1; k < n; k++){
+		vcur = vcpu[0];
+		if(ctl("spawn") < 0)
+			sysfatal("spawn: %r");
+		dfd = open("#X", OREAD);
+		if(dfd < 0) sysfatal("open #X: %r");
+		d = nil;
+		nd = dirreadall(dfd, &d);
+		close(dfd);
+		if(nd < 0) sysfatal("dirreadall: %r");
+		memset(have, 0, sizeof(have));
+		for(i = 0; i < nd; i++)
+			if(strcmp(d[i].name, "clone") != 0){
+				j = atoi(d[i].name);
+				if(j >= 0 && j < MAXVCPU)
+					have[j] = 1;
+			}
+		free(d);
+		got = -1;
+		for(j = 0; j < MAXVCPU; j++)
+			if(have[j] && vcpu[j] == nil){
+				got = j;
+				break;
+			}
+		if(got < 0)
+			sysfatal("spawn: no new vcpu slot");
+		snprint(buf, sizeof(buf), "%d", got);
+		openvcpu(buf, 0);
+	}
+}
 
 static int
 rclookup(char *n)
 {
 	int i;
-	
+
 	for(i = 0; i < RCENT; i++)
-		if(rcname[i] != nil && strcmp(n, rcname[i]) == 0)
+		if(vcur->rcname[i] != nil && strcmp(n, vcur->rcname[i]) == 0)
 			return i;
 	return -1;
-}
-
-char *
-rcflush(int togo)
-{
-	int i, j;
-	static char buf[4096];
-	char *p, *e;
-	uvlong v;
-	
-	p = buf;
-	e = buf + sizeof(buf);
-	*p = 0;
-	for(i = 0; i < (RCENT+63)/64; i++){
-		if(v = rcdirty[i], v != 0){
-			for(j = 0; j < 64; j++)
-				if((v>>j & 1) != 0)
-					p = seprint(p, e, "%s%c%#ullx%c", rcname[i*64+j], togo?'=':' ', rcval[i*64+j], togo?';':'\n');
-			rcdirty[i] = 0;
-		}
-		rcvalid[i] = 0;
-	}
-	if(!togo && p != buf && write(regsfd, buf, p - buf) < p - buf)
-		sysfatal("rcflush: write: %r");
-	return p != buf ? buf : nil;
 }
 
 static void
 rcload(void)
 {
-	static char buf[4096];
 	char *p, *q, *f[2];
 	int nf;
 	int i, rc;
 
 	rcflush(0);
-	rc = pread(regsfd, buf, sizeof(buf) - 1, 0);
+	rc = pread(vcur->regsfd, vcur->rcbuf, sizeof(vcur->rcbuf) - 1, 0);
 	if(rc < 0) sysfatal("rcload: pread: %r");
-	buf[rc] = 0;
-	p = buf;
-	for(i = 0; i < nelem(rcname); i++){
+	vcur->rcbuf[rc] = 0;
+	p = vcur->rcbuf;
+	for(i = 0; i < RCENT; i++){
 		q = strchr(p, '\n');
 		if(q == nil) break;
 		*q = 0;
 		nf = tokenize(p, f, nelem(f));
 		p = q + 1;
 		if(nf < 2) break;
-		rcname[i] = f[0];
-		rcval[i] = strtoull(f[1], nil, 0);
-		rcvalid[i>>6] |= 1ULL<<(i&63);
+		vcur->rcname[i] = f[0];
+		vcur->rcval[i] = strtoull(f[1], nil, 0);
+		vcur->rcvalid[i>>6] |= 1ULL<<(i&63);
 	}
-	for(; i < nelem(rcname); i++){
-		rcname[i] = nil;
-		rcvalid[i>>6] &= ~(1ULL<<(i&63));
+	for(; i < RCENT; i++){
+		vcur->rcname[i] = nil;
+		vcur->rcvalid[i>>6] &= ~(1ULL<<(i&63));
 	}
 }
 
@@ -182,12 +219,37 @@ rget(char *reg)
 	int i;
 
 	i = rclookup(reg);
-	if(i < 0 || (rcvalid[i>>6]>>i&1) == 0){
+	if(i < 0 || (vcur->rcvalid[i>>6]>>i&1) == 0){
 		rcload();
 		i = rclookup(reg);
 		if(i < 0) sysfatal("unknown register %s", reg);
 	}
-	return rcval[i];
+	return vcur->rcval[i];
+}
+
+char *
+rcflush(int togo)
+{
+	int i, j;
+	static char buf[4096];
+	char *p, *e;
+	uvlong v;
+
+	p = buf;
+	e = buf + sizeof(buf);
+	*p = 0;
+	for(i = 0; i < (RCENT+63)/64; i++){
+		if(v = vcur->rcdirty[i], v != 0){
+			for(j = 0; j < 64; j++)
+				if((v>>j & 1) != 0)
+					p = seprint(p, e, "%s%c%#ullx%c", vcur->rcname[i*64+j], togo?'=':' ', vcur->rcval[i*64+j], togo?';':'\n');
+			vcur->rcdirty[i] = 0;
+		}
+		vcur->rcvalid[i] = 0;
+	}
+	if(!togo && p != buf && write(vcur->regsfd, buf, p - buf) < p - buf)
+		sysfatal("rcflush: write: %r");
+	return p != buf ? buf : nil;
 }
 
 void
@@ -197,20 +259,20 @@ rpoke(char *reg, uvlong val, int clean)
 
 	i = rclookup(reg);
 	if(i >= 0){
-		if((rcvalid[i>>6]>>(i&63)&1) != 0 && rcval[i] == val) return;
+		if((vcur->rcvalid[i>>6]>>(i&63)&1) != 0 && vcur->rcval[i] == val) return;
 		goto goti;
 	}
-	for(i = 0; i < nelem(rcname); i++)
-		if(rcname[i] == nil){
-			rcname[i] = reg;
+	for(i = 0; i < RCENT; i++)
+		if(vcur->rcname[i] == nil){
+			vcur->rcname[i] = reg;
 			break;
 		}
-	assert(i < nelem(rcname));
+	assert(i < RCENT);
 goti:
-	rcval[i] = val;
-	rcvalid[i>>6] |= 1ULL<<(i&63);
+	vcur->rcval[i] = val;
+	vcur->rcvalid[i>>6] |= 1ULL<<(i&63);
 	if(!clean)
-		rcdirty[i>>6] |= 1ULL<<(i&63);
+		vcur->rcdirty[i>>6] |= 1ULL<<(i&63);
 }
 
 uvlong
@@ -385,32 +447,46 @@ postexc(char *name, vlong code)
 }
 
 void
-launch(void)
+launch(Vcpu *v)
 {
 	char *s;
 
+	vcur = v;
 	s = rcflush(1);
 	if(ctl("go %s", s == nil ? "" : s) < 0)
 		sysfatal("go %s: %r", s == nil ? "" : s);
-	getexit++;
+	v->getexit++;
 }
 
 static void
-waitproc(void *)
+vcpuloop(void *vp)
 {
-	static char buf[512];
+	Vcpu *v = vp;
+	char buf[512];
 	char *p;
 	int rc;
 
-	threadsetname("waitexit");
+	threadsetname("vcpu%d", v->no);
+	if(v->no == 0){
+		qlock(&devl);
+		launch(v);
+		qunlock(&devl);
+	}
 	for(;;){
-		rc = read(waitfd, buf, sizeof(buf) - 1);
+		rc = read(v->waitfd, buf, sizeof(buf) - 1);
 		if(rc < 0)
-			sysfatal("read: %r");
+			sysfatal("vcpu%d: read wait: %r", v->no);
 		buf[rc] = 0;
 		p = strchr(buf, '\n');
 		if(p != nil) *p = 0;
-		sendp(waitch, strdup(buf));
+		qlock(&devl);
+		vcur = v;
+		v->getexit--;
+		processexit(buf);
+		rcflush(0);
+		if(v->getexit == 0 && v->state == VMRUNNING)
+			launch(v);
+		qunlock(&devl);
 	}
 }
 
@@ -450,56 +526,45 @@ sleeperproc(void *)
 static void
 runloop(void)
 {
-	char *waitmsg;
 	ulong ul;
 	VmxNotif notif;
 
 	lock(&timerlock);
-	proccreate(waitproc, nil, 4096);
 	proccreate(sleeperproc, nil, 4096);
-	launch();
 	for(;;){
 		enum {
-			WAIT,
 			SLEEP,
 			NOTIF,
 		};
 		Alt a[] = {
-			[WAIT] {waitch, &waitmsg, CHANRCV},
 			[SLEEP] {sleepch, &ul, CHANRCV},
 			[NOTIF] {notifch, &notif, CHANRCV},
 			{nil, nil, CHANEND}
 		};
 		switch(alt(a)){
-		case WAIT:
-			getexit--;
-			processexit(waitmsg);
-			free(waitmsg);
-			break;
 		case SLEEP:
+			qlock(&devl);
+			vcur = vcpu[0];
 			pitadvance();
 			rtcadvance();
+			qunlock(&devl);
 			break;
 		case NOTIF:
+			qlock(&devl);
+			vcur = vcpu[0];
 			notif.f(notif.arg);
+			qunlock(&devl);
 			break;
 		}
-		if(getexit == 0 && state == VMRUNNING)
-			launch();
 	}
 }
-
-static int mainid;
 
 void
 sendnotif(void (*f)(void *), void *arg)
 {
 	VmxNotif notif = {f, arg};
-	
-	if(threadid() == mainid)
-		f(arg);
-	else
-		send(notifch, &notif);
+
+	send(notifch, &notif);
 }
 
 extern void vgainit(int);
@@ -572,7 +637,7 @@ usage(void)
 	blanks = strdup(argv0);
 	for(p = blanks; *p != 0; p++)
 		*p = ' ';
-	fprint(2, "usage: %s [ -M mem ] [ -c com1rd[,com1wr] ] [ -C com2rd[,com2r] ] [ -n nic ]\n", argv0);
+	fprint(2, "usage: %s [ -M mem ] [ -N vcpus ] [ -c com1rd[,com1wr] ] [ -C com2rd[,com2r] ] [ -n nic ]\n", argv0);
 	fprint(2, "       %s [ -d blockfile ] [ -r rootdir ] [ -a ] [ -m module ] [ -v|-w vga ] [ -9 srv ] kernel [ args ... ]\n", blanks);
 	threadexitsall("usage");
 }
@@ -588,16 +653,15 @@ threadmain(int argc, char **argv)
 	static int edevn;
 	static uvlong gmemsz = 64*1024*1024;
 	static char *srvname;
+	static int ncpu = 1;
 	extern uintptr fbsz, fbaddr;
 	int newwin = 0;
 	int i;
 
 	quotefmtinstall();
-	mainid = threadid();
 	cpuidinit();
-	waitch = chancreate(sizeof(char *), 32);
 	sleepch = chancreate(sizeof(ulong), 32);
-	notifch = chancreate(sizeof(VmxNotif), 16);
+	notifch = chancreate(sizeof(VmxNotif), 64);
 
 	ARGBEGIN {
 	case 'm':
@@ -652,6 +716,10 @@ threadmain(int argc, char **argv)
 		gmemsz = siparse(EARGF(usage()));
 		if(gmemsz != (uintptr) gmemsz) sysfatal("too much memory for address space");
 		break;
+	case 'N':
+		ncpu = atoi(EARGF(usage()));
+		if(ncpu < 1 || ncpu > MAXVCPU) usage();
+		break;
 	case 'w':
 		newwin = 1;
 	case 'v':
@@ -701,6 +769,11 @@ threadmain(int argc, char **argv)
 	
 	if(srvname != nil) init9p(srvname);
 	if(kconfig != nil) kconfig();
+	if(ncpu > 1)
+		spawnvcpus(ncpu);
+	for(i = 0; i < nvcpu; i++)
+		proccreate(vcpuloop, vcpu[i], 16384);
+	vcur = vcpu[0];
 	runloop();
 	exits(nil);
 }

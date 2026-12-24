@@ -15,6 +15,7 @@ void vmerror(char *, ...);
 #pragma varargck argpos vmerror 1
 #define vmdebug if(!debug) {} else vmerror
 int ctl(char *, ...);
+void launch(Vcpu *);
 void registermmio(uvlong, uvlong, uvlong (*)(int, uvlong, uvlong));
 void reapicinit(void);
 uvlong reapicmsr(int, u32int, uvlong);

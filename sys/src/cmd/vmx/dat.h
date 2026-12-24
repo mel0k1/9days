@@ -2,20 +2,37 @@ typedef struct PCIDev PCIDev;
 typedef struct PCICap PCICap;
 typedef struct PCIBar PCIBar;
 typedef struct Region Region;
+typedef struct Vcpu Vcpu;
 
 extern int irqactive;
 
 enum {
 	VMRUNNING,
-	VMHALT,
 	VMDEAD,
 };
-extern int state;
 extern int debug;
 
 enum {
-	BY2PG = 4096
+	BY2PG = 4096,
+	RCENT = 256,
+	MAXVCPU = 8,
 };
+
+struct Vcpu {
+	int no;
+	char name[16];
+	int ctlfd, regsfd, waitfd, mapfd;
+	int getexit;
+	int state;
+	char rcbuf[4096];
+	char *rcname[RCENT];
+	uvlong rcval[RCENT];
+	uvlong rcvalid[(RCENT+63)/64], rcdirty[(RCENT+63)/64];
+};
+
+extern Vcpu *vcpu[MAXVCPU];
+extern int nvcpu;
+extern Vcpu *vcur;
 
 #define RPC "pc"
 #define RSP "sp"

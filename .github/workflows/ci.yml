@@ -25,6 +25,6 @@ jobs:
       - name: plan9port build deps
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libx11-dev libxext-dev
+          sudo apt-get install -y -qq libx11-dev libxext-dev libxt-dev
       - name: cross-build toolchain and vmx
         run: scripts/crossbuild.sh

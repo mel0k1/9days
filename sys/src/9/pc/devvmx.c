@@ -18,6 +18,7 @@ extern int invvpid(u32int, uvlong, uvlong);
 
 static int gotvmx;
 static vlong procb_ctls, pinb_ctls;
+static u16int vpidseq;
 
 enum {
 	VMX_BASIC_MSR = 0x480,
@@ -37,11 +38,11 @@ enum {
 	VMX_TRUE_EXIT_CTLS_MSR = 0x48F,
 	VMX_TRUE_ENTRY_CTLS_MSR = 0x490,
 	VMX_VMFUNC_MSR = 0x491,
-	
+
 	PINB_CTLS = 0x4000,
 	PINB_EXITIRQ = 1<<0,
 	PINB_EXITNMI = 1<<3,
-	
+
 	PROCB_CTLS = 0x4002,
 	PROCB_IRQWIN = 1<<2,
 	PROCB_TSCOFFSET = 1<<3,
@@ -61,7 +62,7 @@ enum {
 	PROCB_EXITMONITOR = 1<<29,
 	PROCB_EXITPAUSE = 1<<30,
 	PROCB_USECTLS2 = 1<<31,
-	
+
 	PROCB_CTLS2 = 0x401E,
 	PROCB_EPT = 1<<1,
 	PROCB_EXITGDT = 1<<2,
@@ -73,7 +74,7 @@ enum {
 	PFAULT_MATCH = 0x4008,
 	CR3_TARGCNT = 0x400a,
 	MSR_BITMAP = 0x2004,
-	
+
 	VMEXIT_CTLS = 0x400c,
 	VMEXIT_ST_DEBUG = 1<<2,
 	VMEXIT_HOST64 = 1<<9,
@@ -81,29 +82,29 @@ enum {
 	VMEXIT_ST_IA32_PAT = 1<<18,
 	VMEXIT_LD_IA32_PAT = 1<<19,
 	VMEXIT_ST_IA32_EFER = 1<<20,
-	VMEXIT_LD_IA32_EFER = 1<<21,	
-	
+	VMEXIT_LD_IA32_EFER = 1<<21,
+
 	VMEXIT_MSRSTCNT = 0x400e,
 	VMEXIT_MSRLDCNT = 0x4010,
 	VMEXIT_MSRSTADDR = 0x2006,
 	VMEXIT_MSRLDADDR = 0x2008,
 	VMENTRY_MSRLDADDR = 0x200A,
-	
+
 	VMENTRY_CTLS = 0x4012,
 	VMENTRY_LD_DEBUG = 1<<2,
 	VMENTRY_GUEST64 = 1<<9,
 	VMENTRY_LD_IA32_PERF_GLOBAL_CTRL = 1<<13,
 	VMENTRY_LD_IA32_PAT = 1<<14,
 	VMENTRY_LD_IA32_EFER = 1<<15,
-	
+
 	VMENTRY_MSRLDCNT = 0x4014,
 	VMENTRY_INTRINFO = 0x4016,
 	VMENTRY_INTRCODE = 0x4018,
 	VMENTRY_INTRILEN = 0x401a,
-	
+
 	VMCS_TSC_OFFSET = 0x2010,
 	VMCS_LINK = 0x2800,
-	
+
 	GUEST_ES = 0x800,
 	GUEST_CS = 0x802,
 	GUEST_SS = 0x804,
@@ -155,7 +156,7 @@ enum {
 	GUEST_IA32_PAT = 0x2804,
 	GUEST_IA32_EFER = 0x2806,
 	GUEST_IA32_PERF_GLOBAL_CTRL = 0x2808,
-	
+
 	HOST_ES = 0xC00,
 	HOST_CS = 0xC02,
 	HOST_SS = 0xC04,
@@ -176,9 +177,9 @@ enum {
 	HOST_IA32_PAT = 0x2C00,
 	HOST_IA32_EFER = 0x2C02,
 	HOST_IA32_PERF_GLOBAL_CTRL = 0x2C04,
-	
+
 	GUEST_CANINTR = 0x4824,
-	
+
 	VM_INSTRERR = 0x4400,
 	VM_EXREASON = 0x4402,
 	VM_EXINTRINFO = 0x4404,
@@ -194,13 +195,13 @@ enum {
 	VM_IORIP = 0x6408,
 	VM_GUESTVA = 0x640A,
 	VM_GUESTPA = 0x2400,
-	
+
 	VM_VPID = 0x000,
 	VM_EPTPIDX = 0x0004,
-	
+
 	VM_EPTP = 0x201A,
 	VM_EPTPLA = 0x2024,
-	
+
 	INVLOCAL = 1,
 };
 
@@ -211,7 +212,7 @@ enum {
 	CR4VMXE = 1<<13,
 	CR4SMXE = 1<<14,
 	CR4PKE = 1<<22,
-	
+
 	CR0KERNEL = CR0RSVD | 0x30 | (uintptr)0xFFFFFFFF00000000ULL,
 	CR4KERNEL = CR4RSVD | CR4VMXE | CR4SMXE | CR4MCE | CR4PKE | (uintptr)0xFFFFFFFF00000000ULL
 };
@@ -228,6 +229,7 @@ typedef struct VmIntr VmIntr;
 
 struct VmMem {
 	uvlong addr;
+	uvlong end;
 	Segment *seg;
 	uintptr off;
 	char *name;
@@ -236,8 +238,8 @@ struct VmMem {
 };
 
 struct VmxMach {
-	char vmxon[4096]; /* has to be at the start for alignment */
-	char hsave[4096]; /* per-CPU VMRUN host save area, page-aligned right after vmxon */
+	char vmxon[4096];
+	char hsave[4096];
 	QLock;
 	int vms;
 	Vmx *active;
@@ -249,13 +251,49 @@ struct VmIntr {
 	u32int info, code, ilen;
 };
 
+enum {
+	MAXVCPU = 8,
+	NIOAPICRTE = 24,
+	NLVT = 7,
+};
+
+typedef struct GLapic GLapic;
+struct GLapic {
+	Lock;
+	u32int id, tpr, ldr, dfr, spiv, esr;
+	u32int irr[8], isr[8];
+	u32int lvt[NLVT];
+	u32int icrlo, icrhi, dcr, icrt, tick;
+	u64int base;
+	u8int x2, en;
+	int pend;
+};
+
+typedef struct GIoapic GIoapic;
+struct GIoapic {
+	Lock;
+	u32int id, sel;
+	u64int rte[NIOAPICRTE];
+	u8int pin[NIOAPICRTE];
+};
+
+typedef struct Vm Vm;
+struct Vm {
+	Ref;
+	QLock;
+	VmMem mem;
+	uvlong memtop;
+	GIoapic ioapic;
+	Vmx *vcpu[MAXVCPU];
+};
+
 struct Vmx {
-	uchar vmcs[4096]; /* page aligned */
-	uvlong pml4[512]; /* page aligned */
-	u32int msrbits[1024]; /* page aligned */
-	FPsave fp; /* page aligned */
-	u64int msrhost[MAXMSR*2]; /* 16 byte aligned */
-	u64int msrguest[MAXMSR*2]; /* 16 byte aligned */
+	uchar vmcs[4096];
+	uvlong pml4[512];
+	u32int msrbits[1024];
+	FPsave fp;
+	u64int msrhost[MAXMSR*2];
+	u64int msrguest[MAXMSR*2];
 
 	enum {
 		VMXINIT,
@@ -265,29 +303,35 @@ struct Vmx {
 		VMXENDING,
 	} state;
 	int index, machno;
+	int vcpuno;
 	char errstr[ERRMAX];
 	Ureg ureg;
 	uvlong tscoffset;
 	u32int procbctls;
 	uintptr cr2;
 	uintptr xcr0;
-	uintptr dr[8]; /* DR7 is also kept in VMCS */
+	uintptr dr[8];
 	u8int launched;
-	u8int vpid;
+	u8int svminit;
+	u16int vpid;
 	enum {
 		FLUSHVPID = 1,
 		FLUSHEPT = 2,
 		STEP = 4,
 		POSTEX = 8,
 		POSTIRQ = 16,
+		REBUILD = 32,
+		LAPRESET = 64,
+		LAPSIPA = 128,
 	} onentry;
-	
+	u32int sipivec;
+
 	Rendez cmdwait;
 	Lock cmdlock;
 	VmCmd *firstcmd, **lastcmd;
 	VmCmd *postponed;
-	VmMem mem;
-	
+	Vm *vm;
+
 	enum {
 		GOTEXIT = 1,
 		GOTIRQACK = 2,
@@ -295,6 +339,7 @@ struct Vmx {
 	VmIntr exc, irq, irqack;
 
 	int nmsr;
+	GLapic lap;
 };
 
 struct VmCmd {
@@ -328,13 +373,69 @@ static Vmx *moribund;
 static QLock vmxtablock;
 static Vmx **vmxtab;
 static int nvmxtab;
+static Vmx *vmxnew(Vm *);
+
+enum {
+	MSR_EFER	= 0xC0000080,
+	MSR_VM_HSAVE_PA = 0xC0010118,
+	EFERSVME	= 1<<12,
+
+	VMCB_INTERCEPT_CR = 0x000,
+	VMCB_INTERCEPTEXC = 0x008,
+	VMCB_INTERCEPT3 = 0x00C,
+	VMCB_INTERCEPT4 = 0x010,
+	VMCB_IOPM	= 0x040,
+	VMCB_MSRPM	= 0x048,
+	VMCB_ASID	= 0x058,
+	VMCB_TLBCTL	= 0x05C,
+	VMCB_INTCTL	= 0x060,
+	VMCB_EXITCODE	= 0x070,
+	VMCB_EXITINFO1	= 0x078,
+	VMCB_EXITINFO2	= 0x080,
+	VMCB_EXITINTINF = 0x088,
+
+	VMCB_SAVE	= 0x400,
+	VMCB_CPL	= VMCB_SAVE+0x0CB,
+	VMCB_EFER	= VMCB_SAVE+0x0D0,
+	VMCB_CR4	= VMCB_SAVE+0x150,
+	VMCB_CR3	= VMCB_SAVE+0x158,
+	VMCB_CR0	= VMCB_SAVE+0x160,
+	VMCB_DR7	= VMCB_SAVE+0x168,
+	VMCB_RFLAGS	= VMCB_SAVE+0x178,
+	VMCB_RIP	= VMCB_SAVE+0x180,
+	VMCB_RSP	= VMCB_SAVE+0x1D8,
+	VMCB_RAX	= VMCB_SAVE+0x1F8,
+	VMCB_CR2	= VMCB_SAVE+0x240,
+	VMCB_G_PAT	= VMCB_SAVE+0x268,
+
+	SVMEX_CR8RD	= 0x08,
+	SVMEX_CR8WR	= 0x18,
+	SVMEX_INTR	= 0x60,
+	SVMEX_VINTR	= 0x64,
+	SVMEX_HLT	= 0x78,
+	SVMEX_IOIO	= 0x7B,
+	SVMEX_MSR	= 0x7C,
+	SVMEX_CPUID	= 0x7D,
+	SVMEX_VMMCALL	= 0x9E,
+	SVMEX_NPF	= 0x400,
+
+	VMX_EXINTR	= 1,
+	VMX_HLT		= 12,
+	VMX_CPUID	= 10,
+	VMX_VMCALL	= 18,
+	VMX_MOVCR	= 28,
+	VMX_IOIO	= 30,
+	VMX_MSR		= 31,
+	VMX_MSRW	= 32,
+	VMX_EPTVIOL	= 48,
+};
 
 void
 vmxprocrestore(Proc *p)
 {
 	int s;
 	Vmx *vmx;
-	
+
 	s = splhi();
 	vmx = p->vmx;
 	if(vmxmach->active != vmx){
@@ -351,6 +452,8 @@ static u64int svmcsread(u32int);
 static int svmcswrite(u32int, u64int);
 static int svmdetect(void);
 static int svmrun(Vmx *);
+static u64int svmget64(Vmx *, u32int);
+static int svmioilen(Vmx *);
 
 static u64int
 vmcsread(u32int addr)
@@ -407,7 +510,7 @@ static char *
 cr0fakeread(Vmx *, char *p, char *e)
 {
 	uvlong guest, mask, shadow;
-	
+
 	guest = vmcsread(GUEST_CR0);
 	mask = vmcsread(GUEST_CR0MASK);
 	shadow = vmcsread(GUEST_CR0SHADOW);
@@ -418,7 +521,7 @@ static char *
 cr4fakeread(Vmx *, char *p, char *e)
 {
 	uvlong guest, mask, shadow;
-	
+
 	guest = vmcsread(GUEST_CR4);
 	mask = vmcsread(GUEST_CR4MASK);
 	shadow = vmcsread(GUEST_CR4SHADOW);
@@ -447,7 +550,7 @@ static int
 cr0realwrite(Vmx *, char *s)
 {
 	uvlong v;
-	
+
 	v = parseval(s);
 	vmcswrite(GUEST_CR0, vmcsread(GUEST_CR0) & CR0KERNEL | v & ~CR0KERNEL);
 	updatelma();
@@ -458,7 +561,7 @@ static int
 cr0maskwrite(Vmx *, char *s)
 {
 	uvlong v;
-	
+
 	v = parseval(s);
 	vmcswrite(GUEST_CR0MASK, v | CR0KERNEL);
 	return 0;
@@ -468,7 +571,7 @@ static int
 eferwrite(Vmx *, char *s)
 {
 	uvlong v;
-	
+
 	v = parseval(s);
 	vmcswrite(GUEST_IA32_EFER, v);
 	updatelma();
@@ -479,7 +582,7 @@ static int
 cr4realwrite(Vmx *, char *s)
 {
 	uvlong v;
-	
+
 	v = parseval(s);
 	vmcswrite(GUEST_CR4, vmcsread(GUEST_CR4) & CR4KERNEL | v & ~CR4KERNEL);
 	return 0;
@@ -489,7 +592,7 @@ static int
 cr4maskwrite(Vmx *, char *s)
 {
 	uvlong v;
-	
+
 	v = parseval(s);
 	vmcswrite(GUEST_CR4MASK, v | CR4KERNEL);
 	return 0;
@@ -499,7 +602,7 @@ static int
 dr7write(Vmx *vmx, char *s)
 {
 	uvlong v;
-	
+
 	v = (u32int) parseval(s);
 	vmcswrite(GUEST_DR7, vmx->dr[7] = (u32int) v);
 	return 0;
@@ -522,7 +625,7 @@ static int
 dr6write(Vmx *vmx, char *s)
 {
 	uvlong v;
-	
+
 	v = parseval(s);
 	vmx->dr[6] = (u32int) v;
 	return 0;
@@ -531,7 +634,7 @@ dr6write(Vmx *vmx, char *s)
 typedef struct GuestReg GuestReg;
 struct GuestReg {
 	int offset;
-	u8int size; /* in bytes; 0 means == uintptr */
+	u8int size;
 	char *name;
 	char *(*read)(Vmx *, char *, char *);
 	int (*write)(Vmx *, char *);
@@ -637,7 +740,7 @@ eptwalk(Vmx *vmx, uvlong addr)
 	uvlong *tab, *nt;
 	uvlong v;
 	int i;
-	
+
 	tab = vmx->pml4;
 	if(tab == nil)
 		error(Egreg);
@@ -662,7 +765,7 @@ eptfree(uvlong *tab, int level)
 {
 	int i;
 	uvlong v, *t;
-	
+
 	if(tab == nil)
 		error(Egreg);
 	if(level < 3){
@@ -676,7 +779,7 @@ eptfree(uvlong *tab, int level)
 		}
 	}
 	if(level > 0)
-		free(tab);		
+		free(tab);
 }
 
 static void
@@ -707,6 +810,587 @@ epttranslate(Vmx *vmx, VmMem *mp, uvlong end)
 
 static char *mtype[] = {"uc", "wc", "02", "03", "wt", "wp", "wb", "07"};
 
+static GLapic *lapreg[128];
+static int nlapreg;
+static Lock lapreglock;
+static u32int lapdivtab[] = {2, 4, 8, 16, 32, 64, 128, 1};
+
+static int
+lapauth(Vm *vm)
+{
+	return vm->vcpu[1] != nil || (vm->vcpu[0] != nil && vm->vcpu[0]->lap.x2 && vm->vcpu[0]->lap.en);
+}
+
+static void
+lapreset(GLapic *a, int id)
+{
+	int i;
+
+	a->id = id;
+	a->spiv = 0xff;
+	a->base = 0xfee00000;
+	a->pend = -1;
+	a->dcr = 0;
+	for(i = 0; i < NLVT; i++)
+		a->lvt[i] = 1<<16;
+}
+
+static void
+lapregadd(GLapic *a)
+{
+	ilock(&lapreglock);
+	if(nlapreg < nelem(lapreg))
+		lapreg[nlapreg++] = a;
+	iunlock(&lapreglock);
+}
+
+static void
+lapregdel(GLapic *a)
+{
+	int i, j;
+
+	ilock(&lapreglock);
+	for(i = 0; i < nlapreg; i++)
+		if(lapreg[i] == a){
+			for(j = i; j < nlapreg - 1; j++)
+				lapreg[j] = lapreg[j + 1];
+			nlapreg--;
+			break;
+		}
+	iunlock(&lapreglock);
+}
+
+static void
+lapdeliver(Vmx *t, int vec)
+{
+	GLapic *a;
+
+	if(vec < 16 || vec > 255)
+		return;
+	a = &t->lap;
+	lock(a);
+	if(a->en && (a->spiv & 1<<8) != 0)
+		a->irr[vec >> 5] |= 1 << (vec & 31);
+	unlock(a);
+}
+
+static int
+lapmatch(GLapic *a, u32int dest)
+{
+	if((a->dfr & 0xf) == 0xf)
+		return (a->ldr >> 24 & dest >> 24 & 0xff) != 0;
+	return (a->ldr >> 24 & dest >> 24 & 0xff) != 0 || ((a->ldr >> 4 & 0xf) == (dest >> 4 & 0xf) && (a->ldr & dest & 0xf) != 0);
+}
+
+static void
+lapitarget(Vmx *t, int dt, int vec)
+{
+	switch(dt){
+	case 0:
+	case 1:
+		lapdeliver(t, vec);
+		break;
+	case 5:
+		t->onentry |= LAPRESET;
+		wakeup(&t->cmdwait);
+		break;
+	case 6:
+		t->sipivec = vec;
+		t->onentry |= LAPSIPA;
+		t->state = VMXRUNNING;
+		wakeup(&t->cmdwait);
+		break;
+	default:
+		t->irq.info = 1<<31 | dt<<8 | vec;
+		t->irq.code = 0;
+		t->irq.ilen = 0;
+		t->onentry |= POSTIRQ;
+		wakeup(&t->cmdwait);
+		break;
+	}
+}
+
+static void
+lapipi(Vmx *s, u32int lo, u32int hi)
+{
+	Vm *vm;
+	Vmx *t;
+	int dt, sh, dm, vec, i;
+
+	vm = s->vm;
+	dt = lo >> 8 & 7;
+	sh = lo >> 18 & 3;
+	dm = lo >> 11 & 1;
+	vec = lo & 0xff;
+	if(dt == 1)
+		dt = 0;
+	if(!lapauth(vm)){
+		if(sh == 0)
+			for(i = 0; i < MAXVCPU; i++){
+				t = vm->vcpu[i];
+				if(t != nil && t != s)
+					continue;
+				if(dm == 0 ? t == nil || t->lap.id == hi >> 24 : t == nil || lapmatch(&t->lap, hi))
+					lapitarget(t, dt, vec);
+			}
+		else
+			lapitarget(s, dt, vec);
+		return;
+	}
+	if(sh == 0)
+		for(i = 0; i < MAXVCPU; i++){
+			t = vm->vcpu[i];
+			if(t == nil)
+				continue;
+			if(dm == 0 ? t->lap.id == hi >> 24 : lapmatch(&t->lap, hi))
+				lapitarget(t, dt, vec);
+		}
+	else if(sh == 1)
+		lapitarget(s, dt, vec);
+	else
+		for(i = 0; i < MAXVCPU; i++){
+			t = vm->vcpu[i];
+			if(t == nil || t == s && sh == 2)
+				continue;
+			lapitarget(t, dt, vec);
+		}
+}
+
+static int
+lapinject(Vmx *v, u32int *procb)
+{
+	GLapic *a;
+	u32int x;
+	int i, m, vec;
+
+	a = &v->lap;
+	if(!lapauth(v->vm))
+		return 0;
+	lock(a);
+	if(!a->en || (a->spiv & 1<<8) == 0 || a->pend >= 0){
+		unlock(a);
+		return 0;
+	}
+	vec = -1;
+	for(i = 7; i >= 0 && vec < 0; i--){
+		x = a->irr[i] & ~a->isr[i];
+		if(x == 0)
+			continue;
+		for(m = 31; m >= 0; m--)
+			if((x >> m & 1) != 0){
+				if((i<<5 | m) >= 16 && (i<<5 | m) >> 4 > a->tpr >> 4)
+					vec = i<<5 | m;
+				break;
+			}
+	}
+	if(vec < 0){
+		unlock(a);
+		return 0;
+	}
+	if((vmcsread(GUEST_RFLAGS) & 1<<9) == 0 || (vmcsread(GUEST_CANINTR) & 3) != 0){
+		*procb |= PROCB_IRQWIN;
+		unlock(a);
+		return 0;
+	}
+	a->irr[vec >> 5] &= ~(1 << (vec & 31));
+	a->isr[vec >> 5] |= 1 << (vec & 31);
+	a->pend = vec;
+	unlock(a);
+	vmcswrite(VMENTRY_INTRINFO, 1<<31 | vec);
+	vmcswrite(VMENTRY_INTRCODE, 0);
+	vmcswrite(VMENTRY_INTRILEN, 0);
+	v->got |= GOTIRQACK;
+	v->irqack.info = vec;
+	v->irqack.code = 0;
+	v->irqack.ilen = 0;
+	return 1;
+}
+
+static void
+lapeoi(Vmx *v)
+{
+	GLapic *a;
+	int vec;
+
+	a = &v->lap;
+	lock(a);
+	vec = a->pend;
+	a->pend = -1;
+	if(vec >= 0)
+		a->isr[vec >> 5] &= ~(1 << (vec & 31));
+	unlock(a);
+}
+
+static u32int
+lapicr(GLapic *a, u32int o)
+{
+	int i;
+
+	switch(o){
+	case 0x020: return a->id << 24;
+	case 0x030: return 0x00150014;
+	case 0x080: return a->tpr;
+	case 0x0d0: return a->ldr;
+	case 0x0e0: return a->dfr;
+	case 0x0f0: return a->spiv;
+	case 0x280: return a->esr;
+	case 0x300: return a->icrlo;
+	case 0x310: return a->icrhi;
+	case 0x380: return a->icrt;
+	case 0x3e0: return a->dcr;
+	}
+	if(o >= 0x100 && o < 0x180)
+		return a->isr[(o - 0x100) >> 4];
+	if(o >= 0x180 && o < 0x200)
+		return 0;
+	if(o >= 0x200 && o < 0x280)
+		return a->irr[(o - 0x200) >> 4];
+	i = (o - 0x320) >> 4;
+	if(o >= 0x320 && i < NLVT && (o & 0xf) == 0)
+		return a->lvt[i];
+	return 0;
+}
+
+static void
+lapicw(Vmx *v, u32int o, u32int val)
+{
+	GLapic *a;
+	int i;
+
+	a = &v->lap;
+	switch(o){
+	case 0x020: a->id = val >> 24; break;
+	case 0x080: a->tpr = val & 0xff; break;
+	case 0x0b0: lapeoi(v); break;
+	case 0x0d0: a->ldr = val; break;
+	case 0x0e0: a->dfr = val; break;
+	case 0x0f0: a->spiv = val & 0x1ff; break;
+	case 0x300: a->icrlo = val; break;
+	case 0x310: a->icrhi = val; break;
+	case 0x380: a->icrt = val; a->tick = val; break;
+	case 0x390: a->tick = val; break;
+	case 0x3e0: a->dcr = val & 0xb; break;
+	default:
+		i = (o - 0x320) >> 4;
+		if(o >= 0x320 && i < NLVT && (o & 0xf) == 0)
+			a->lvt[i] = val & 0x1ffff;
+		break;
+	}
+}
+
+static u64int
+lapmsrr(Vmx *v, u32int msr)
+{
+	if(msr == 0x1b)
+		return v->lap.base | (u64int)v->lap.x2 << 10 | 1<<11;
+	if(msr < 0x800 || msr > 0x8ff)
+		return 0;
+	return lapicr(&v->lap, (msr - 0x800) << 4);
+}
+
+static int
+lapmsrw(Vmx *v, u32int msr, u64int val)
+{
+	if(msr == 0x1b){
+		v->lap.base = val & ~0xfffull;
+		v->lap.x2 = val >> 10 & 1;
+		v->lap.en = val >> 11 & 1;
+		return 0;
+	}
+	if(msr == 0x830){
+		lapicw(v, 0x300, val);
+		lapicw(v, 0x310, val >> 32);
+		lapipi(v, val, val >> 32);
+		return 0;
+	}
+	if(msr < 0x800 || msr > 0x8ff)
+		return -1;
+	lapicw(v, (msr - 0x800) << 4, val);
+	return 0;
+}
+
+static void
+ioapicreset(GIoapic *g)
+{
+	int i;
+
+	g->id = 0;
+	g->sel = 0;
+	for(i = 0; i < NIOAPICRTE; i++)
+		g->rte[i] = 1<<16;
+}
+
+static void
+ioapicdeliver(Vm *vm, u64int rte)
+{
+	Vmx *t;
+	u32int vec, hi;
+	int dm, i;
+
+	if((rte >> 16 & 1) != 0)
+		return;
+	if((rte >> 8 & 7) > 1)
+		return;
+	vec = rte & 0xff;
+	hi = rte >> 32;
+	dm = rte >> 11 & 1;
+	for(i = 0; i < MAXVCPU; i++){
+		t = vm->vcpu[i];
+		if(t == nil || vec < 16)
+			continue;
+		if(dm == 0 ? t->lap.id != hi >> 24 : !lapmatch(&t->lap, hi))
+			continue;
+		if(lapauth(vm))
+			lapdeliver(t, vec);
+		else{
+			t->irq.info = 1<<31 | vec;
+			t->irq.code = 0;
+			t->irq.ilen = 0;
+			t->onentry |= POSTIRQ;
+			wakeup(&t->cmdwait);
+		}
+	}
+}
+
+static void
+ioapiplin(Vm *vm, int pin, int s)
+{
+	GIoapic *g;
+
+	if(pin < 0 || pin >= NIOAPICRTE)
+		return;
+	g = &vm->ioapic;
+	lock(g);
+	if(s){
+		if(g->pin[pin] == 0){
+			g->pin[pin] = 1;
+			ioapicdeliver(vm, g->rte[pin]);
+		}
+	}else
+		g->pin[pin] = 0;
+	unlock(g);
+}
+
+static int
+ioapicwreg(Vm *vm, u32int reg, u32int val)
+{
+	GIoapic *g;
+	int j;
+
+	g = &vm->ioapic;
+	lock(g);
+	switch(reg){
+	case 0x00:
+		g->sel = val & 0xff;
+		break;
+	case 0x01:
+		g->id = val >> 24;
+		break;
+	case 0x10:
+		j = (int)(g->sel - 0x10) >> 1;
+		if(j >= 0 && j < NIOAPICRTE){
+			if((g->sel & 1) == 0)
+				g->rte[j] = g->rte[j] & 0xffffffff00000000ULL | val;
+			else
+				g->rte[j] = g->rte[j] & 0xffffffffULL | (u64int)val << 32;
+		}
+		break;
+	}
+	unlock(g);
+	return 0;
+}
+
+static u32int
+lapdiv(int dcr)
+{
+	switch(dcr){
+	case 0: return 2;
+	case 1: return 4;
+	case 2: return 8;
+	case 3: return 16;
+	case 8: return 32;
+	case 9: return 64;
+	case 10: return 128;
+	case 11: return 1;
+	}
+	return 1;
+}
+
+static void
+laptick(void)
+{
+	GLapic *la[128];
+	Vmx *v;
+	GLapic *a;
+	int i, n, vec;
+
+	ilock(&lapreglock);
+	n = nlapreg;
+	memmove(la, lapreg, n * sizeof(GLapic *));
+	iunlock(&lapreglock);
+	for(i = 0; i < n; i++){
+		a = la[i];
+		v = (Vmx*)((char*)a - offsetof(Vmx, lap));
+		if(v->vm == nil || v->vm->vcpu[v->vcpuno] != v)
+			continue;
+		lock(a);
+		if(!a->en || (a->spiv & 1<<8) == 0 || (a->lvt[1] & 1<<16) != 0 || a->icrt == 0){
+			unlock(a);
+			continue;
+		}
+		a->tick -= lapdiv(a->dcr);
+		if(a->tick <= 0){
+			vec = a->lvt[1] & 0xff;
+			a->tick = (a->lvt[1] & 1<<17) != 0 ? a->icrt : 0;
+			unlock(a);
+			if(vec < 16)
+				continue;
+			if(lapauth(v->vm))
+				lapdeliver(v, vec);
+			else{
+				v->irq.info = 1<<31 | vec;
+				v->irq.code = 0;
+				v->irq.ilen = 0;
+				v->onentry |= POSTIRQ;
+				wakeup(&v->cmdwait);
+			}
+			continue;
+		}
+		unlock(a);
+	}
+}
+
+static void
+vcpuinit(Vmx *v)
+{
+	int i;
+	uintptr cr;
+
+	memset(&v->ureg, 0, sizeof v->ureg);
+	v->launched = 0;
+	v->cr2 = 0;
+	vmcswrite(GUEST_RIP, 0xfff0);
+	vmcswrite(GUEST_RSP, 0);
+	vmcswrite(GUEST_RFLAGS, 2);
+	vmcswrite(GUEST_CS, 0xf000);
+	vmcswrite(GUEST_CSBASE, 0xffff0000);
+	vmcswrite(GUEST_CSLIMIT, 0xffff);
+	vmcswrite(GUEST_CSPERM, 0x9b);
+	vmcswrite(GUEST_DS, 0);
+	vmcswrite(GUEST_ES, 0);
+	vmcswrite(GUEST_SS, 0);
+	vmcswrite(GUEST_FSBASE, 0);
+	vmcswrite(GUEST_GSBASE, 0);
+	vmcswrite(GUEST_DSBASE, 0);
+	vmcswrite(GUEST_ESBASE, 0);
+	vmcswrite(GUEST_SSBASE, 0);
+	vmcswrite(GUEST_DSLIMIT, 0xffff);
+	vmcswrite(GUEST_ESLIMIT, 0xffff);
+	vmcswrite(GUEST_SSLIMIT, 0xffff);
+	vmcswrite(GUEST_DSPERM, 0x93);
+	vmcswrite(GUEST_ESPERM, 0x93);
+	vmcswrite(GUEST_SSPERM, 0x93);
+	vmcswrite(GUEST_CR0, 0x10);
+	vmcswrite(GUEST_CR0SHADOW, 0x10);
+	cr = getcr4() & CR4KERNEL & ~(1<<4|1<<5|1<<9|1<<13);
+	vmcswrite(GUEST_CR4, cr);
+	vmcswrite(GUEST_CR4SHADOW, cr);
+	vmcswrite(GUEST_CR3, 0);
+	vmcswrite(GUEST_IA32_EFER, 0);
+	vmcswrite(GUEST_DR7, 0x400);
+	for(i = 0; i < 8; i++)
+		v->dr[i] = 0;
+	v->dr[7] = 0x400;
+	lock(&v->lap);
+	v->lap.tpr = 0;
+	v->lap.pend = -1;
+	memset(v->lap.irr, 0, sizeof v->lap.irr);
+	memset(v->lap.isr, 0, sizeof v->lap.isr);
+	unlock(&v->lap);
+}
+
+static void
+vcpusipi(Vmx *v)
+{
+	vmcswrite(GUEST_CS, v->sipivec << 8);
+	vmcswrite(GUEST_CSBASE, (u32int)v->sipivec << 12);
+	vmcswrite(GUEST_CSLIMIT, 0xffff);
+	vmcswrite(GUEST_CSPERM, 0x9b);
+	vmcswrite(GUEST_RIP, 0);
+	vmcswrite(GUEST_RFLAGS, 2);
+}
+
+static u64int *
+uregreg(Ureg *u, int n)
+{
+	switch(n){
+	case 0: return &u->ax;
+	case 1: return &u->cx;
+	case 2: return &u->dx;
+	case 3: return &u->bx;
+	case 4: return &u->sp;
+	case 5: return &u->bp;
+	case 6: return &u->si;
+	case 7: return &u->di;
+	default: return &u->r8 + n - 8;
+	}
+}
+
+static int
+cr8hook(Vmx *vmx)
+{
+	u32int qual, op;
+	u64int *r;
+
+	qual = vmcsread(VM_EXQUALIF);
+	if((qual & 0xf) != 8)
+		return 0;
+	op = qual >> 4 & 3;
+	if(op > 1)
+		return 0;
+	if(gotsvm){
+		if(svmget64(vmx, VMCB_EXITCODE) == 0x08){
+			r = uregreg(&vmx->ureg, svmget64(vmx, VMCB_EXITINFO1) & 0xf);
+			*r = vmx->lap.tpr >> 4;
+		}else
+			vmx->lap.tpr = svmget64(vmx, VMCB_EXITINFO1) << 4 & 0xff;
+		return 1;
+	}
+	r = uregreg(&vmx->ureg, qual >> 8 & 0xf);
+	if(op == 1)
+		*r = vmx->lap.tpr >> 4;
+	else
+		vmx->lap.tpr = *r << 4 & 0xff;
+	return 1;
+}
+
+static int
+msrhook(Vmx *vmx)
+{
+	u32int reason, msr;
+	u64int val;
+	int wr;
+
+	reason = vmcsread(VM_EXREASON) & 0xffff;
+	msr = vmx->ureg.cx;
+	wr = reason == 32;
+	if(gotsvm)
+		wr = (svmget64(vmx, VMCB_EXITINFO1) & 1) != 0;
+	if(msr != 0x1b && (msr < 0x800 || msr > 0x8ff))
+		return 0;
+	if(wr){
+		val = (uvlong)vmx->ureg.ax | (uvlong)vmx->ureg.dx << 32;
+		lapmsrw(vmx, msr, val);
+	}else{
+		val = lapmsrr(vmx, msr);
+		vmx->ureg.ax = val;
+		vmx->ureg.dx = val >> 32;
+	}
+	vmcswrite(GUEST_RIP, vmcsread(GUEST_RIP) + vmcsread(VM_EXINSTRLEN));
+	return 1;
+}
+
+
 static int
 cmdgetmeminfo(VmCmd *cmd, va_list va)
 {
@@ -714,13 +1398,13 @@ cmdgetmeminfo(VmCmd *cmd, va_list va)
 	char *p0, *e, *p;
 	char attr[4];
 	char mt[4];
-	
+
 	p0 = va_arg(va, char *);
 	e = va_arg(va, char *);
 	p = p0;
 	if(p < e)
 		*p = 0;
-	for(mp = cmd->vmx->mem.next; mp != &cmd->vmx->mem; mp = mp->next){
+	for(mp = cmd->vmx->vm->mem.next; mp != &cmd->vmx->vm->mem; mp = mp->next){
 		if(mp->seg == nil)
 			continue;
 		attr[0] = (mp->attr & 1) != 0 ? 'r' : '-';
@@ -749,7 +1433,7 @@ static VmMem *
 vmmemremove(VmMem *p)
 {
 	VmMem *r;
-	
+
 	r = p->next;
 	p->next->prev = p->prev;
 	p->prev->next = p->next;
@@ -764,27 +1448,35 @@ cmdclearmeminfo(VmCmd *cmd, va_list)
 {
 	VmMem *mp;
 	Vmx *vmx;
+	Vm *vm;
+	int i;
 
 	vmx = cmd->vmx;
-	eptfree(cmd->vmx->pml4, 0);
-	for(mp = vmx->mem.next; mp != &vmx->mem; )
+	vm = vmx->vm;
+	for(i = 0; i < MAXVCPU; i++)
+		if(vm->vcpu[i] != nil){
+			eptfree(vm->vcpu[i]->pml4, 0);
+			vm->vcpu[i]->onentry |= FLUSHEPT;
+		}
+	qlock(vm);
+	for(mp = vm->mem.next; mp != &vm->mem; )
 		mp = vmmemremove(mp);
-	vmx->mem.prev = &vmx->mem;
-	vmx->mem.next = &vmx->mem;
-	vmx->onentry |= FLUSHEPT;
+	vm->mem.prev = &vm->mem;
+	vm->mem.next = &vm->mem;
+	vm->memtop = 0;
+	qunlock(vm);
 	return 0;
 }
 
-
 static void
-vmmemupdate(Vmx *vmx, VmMem *mp, uvlong end)
+vmmemupdate(Vm *vm, VmMem *mp, uvlong end)
 {
 	VmMem *p, *q;
-	
-	for(p = vmx->mem.prev; p != &vmx->mem; p = p->prev)
+
+	for(p = vm->mem.prev; p != &vm->mem; p = p->prev)
 		if(p->addr <= end || end == 0)
 			break;
-	if(p == &vmx->mem || p->addr < mp->addr){
+	if(p == &vm->mem || p->addr < mp->addr){
 		q = smalloc(sizeof(VmMem));
 		*q = *p;
 		if(p->seg != nil){
@@ -797,17 +1489,21 @@ vmmemupdate(Vmx *vmx, VmMem *mp, uvlong end)
 	if(q->seg != nil)
 		q->off += end - q->addr;
 	q->addr = end;
-	for(p = vmx->mem.next; p != &vmx->mem; p = p->next)
+	for(p = vm->mem.next; p != &vm->mem; p = p->next)
 		if(p->addr >= mp->addr)
 			break;
 	vmmeminsert(p, mp);
 	while(p != q)
 		p = vmmemremove(p);
-	for(p = vmx->mem.next; p != &vmx->mem; )
+	for(p = vm->mem.next; p != &vm->mem; )
 		if(p->seg == p->prev->seg && (p->seg == nil || p->addr - p->prev->addr == p->off - p->prev->off))
 			p = vmmemremove(p);
 		else
 			p = p->next;
+	if(end > vm->memtop)
+		vm->memtop = end;
+	for(p = vm->mem.next; p != &vm->mem; p = p->next)
+		p->end = p->next != &vm->mem ? p->next->addr : vm->memtop;
 }
 
 extern Segment* (*_globalsegattach)(char*);
@@ -821,7 +1517,7 @@ cmdsetmeminfo(VmCmd *cmd, va_list va)
 	VmMem *mp;
 	int rc;
 	uvlong end;
-	
+
 	p0 = va_arg(va, char *);
 	p = p0;
 	mp = nil;
@@ -905,7 +1601,12 @@ cmdsetmeminfo(VmCmd *cmd, va_list va)
 		}
 		poperror();
 		epttranslate(cmd->vmx, mp, end);
-		vmmemupdate(cmd->vmx, mp, end);
+		qlock(cmd->vmx->vm);
+		vmmemupdate(cmd->vmx->vm, mp, end);
+		for(j = 0; j < MAXVCPU; j++)
+			if(cmd->vmx->vm->vcpu[j] != nil && cmd->vmx->vm->vcpu[j] != cmd->vmx)
+				cmd->vmx->vm->vcpu[j]->onentry |= REBUILD;
+		qunlock(cmd->vmx->vm);
 		mp = nil;
 	}
 	free(mp);
@@ -922,11 +1623,11 @@ vmxreset(void)
 	cpuid(1, 0, regs);
 	if((regs[2] & 1<<5) == 0)
 		return;
-	/* check if disabled by BIOS */
+
 	if(rdmsr(0x3a, &msr) < 0)
 		return;
 	if((msr & 5) != 5){
-		if((msr & 1) == 0){ /* msr still unlocked */
+		if((msr & 1) == 0){
 			wrmsr(0x3a, msr | 5);
 			if(rdmsr(0x3a, &msr) < 0)
 				return;
@@ -947,6 +1648,7 @@ vmxreset(void)
 		if(vmxmachp(i) == nil)
 			error(Enomem);
 	}
+	addclock0link(laptick, 10);
 	gotvmx = 1;
 }
 
@@ -971,7 +1673,7 @@ static void
 vmxtrapmsr(Vmx *vmx, u32int msr, enum { TRAPRD = 1, TRAPWR = 2 } state)
 {
 	u32int m;
-	
+
 	if(msr >= 0x2000 && (u32int)(msr - 0xc0000000) >= 0x2000)
 		return;
 	msr = msr & 0x1fff | msr >> 18 & 0x2000;
@@ -992,11 +1694,11 @@ vmcsinit(Vmx *vmx)
 	vlong msr;
 	u32int x;
 	int s;
-	
+
 	memset(&vmx->ureg, 0, sizeof(vmx->ureg));
 	vmx->launched = 0;
-	vmx->onentry = 0;	
-	
+	vmx->onentry = 0;
+
 	if(rdmsr(VMX_BASIC_MSR, &msr) < 0)
 		error("rdmsr(VMX_BASIC_MSR) failed");
 	if((msr & 1ULL<<55) != 0){
@@ -1013,27 +1715,28 @@ vmcsinit(Vmx *vmx)
 
 	if(rdmsr(VMX_PINB_CTLS_MSR, &msr) < 0)
 		error("rdmsr(VMX_PINB_CTLS_MSR failed");
-	x = (u32int)pinb_ctls | 1<<1 | 1<<2 | 1<<4; /* currently reserved default1 bits */
+	x = (u32int)pinb_ctls | 1<<1 | 1<<2 | 1<<4;
 	x |= PINB_EXITIRQ | PINB_EXITNMI;
 	x &= pinb_ctls >> 32;
 	vmcswrite(PINB_CTLS, x);
-	
+
 	if(rdmsr(VMX_PROCB_CTLS_MSR, &msr) < 0)
 		error("rdmsr(VMX_PROCB_CTLS_MSR failed");
-	x = (u32int)procb_ctls | 1<<1 | 7<<4 | 1<<8 | 1<<13 | 1<<14 | 1<<26; /* currently reserved default1 bits */
+	x = (u32int)procb_ctls | 1<<1 | 7<<4 | 1<<8 | 1<<13 | 1<<14 | 1<<26;
 	x |= PROCB_TSCOFFSET | PROCB_EXITMWAIT | PROCB_EXITMONITOR | PROCB_EXITHLT;
 	x |= PROCB_EXITMOVDR | PROCB_EXITIO | PROCB_MSRBITMAP;
+	x |= PROCB_EXITCR8LD | PROCB_EXITCR8ST;
 	x |= PROCB_USECTLS2;
 	x &= msr >> 32;
 	vmcswrite(PROCB_CTLS, x);
 	vmx->procbctls = x;
-	
+
 	if(rdmsr(VMX_PROCB_CTLS2_MSR, &msr) < 0)
 		error("rdmsr(VMX_PROCB_CTLS2_MSR failed");
 	x = PROCB_EPT | PROCB_VPID | PROCB_UNRESTR;
 	x &= msr >> 32;
 	vmcswrite(PROCB_CTLS2, x);
-	
+
 	if(rdmsr(VMX_VMEXIT_CTLS_MSR, &msr) < 0)
 		error("rdmsr(VMX_VMEXIT_CTLS_MSR failed");
 	x = (u32int)msr;
@@ -1042,18 +1745,18 @@ vmcsinit(Vmx *vmx)
 	x |= VMEXIT_LD_IA32_PAT | VMEXIT_LD_IA32_EFER | VMEXIT_ST_DEBUG | VMEXIT_ST_IA32_EFER;
 	x &= msr >> 32;
 	vmcswrite(VMEXIT_CTLS, x);
-	
+
 	if(rdmsr(VMX_VMENTRY_CTLS_MSR, &msr) < 0)
 		error("rdmsr(VMX_VMENTRY_CTLS_MSR failed");
 	x = (u32int)msr;
 	x |= VMENTRY_LD_IA32_PAT | VMENTRY_LD_IA32_EFER | VMENTRY_LD_DEBUG;
 	x &= msr >> 32;
 	vmcswrite(VMENTRY_CTLS, x);
-	
+
 	vmcswrite(CR3_TARGCNT, 0);
 	vmcswrite(VMENTRY_INTRINFO, 0);
 	vmcswrite(VMCS_LINK, -1);
-	
+
 	vmcswrite(HOST_CS, KESEL);
 	vmcswrite(HOST_DS, KDSEL);
 	vmcswrite(HOST_ES, KDSEL);
@@ -1077,11 +1780,11 @@ vmcsinit(Vmx *vmx)
 	if(rdmsr(Efer, &msr) < 0)
 		error("rdmsr(IA32_EFER) failed");
 	vmcswrite(HOST_IA32_EFER, msr);
-	
+
 	vmcswrite(EXC_BITMAP, 1<<18|1<<1);
 	vmcswrite(PFAULT_MASK, 0);
 	vmcswrite(PFAULT_MATCH, 0);
-	
+
 	vmcswrite(GUEST_CSBASE, 0);
 	vmcswrite(GUEST_DSBASE, 0);
 	vmcswrite(GUEST_ESBASE, 0);
@@ -1109,20 +1812,22 @@ vmcsinit(Vmx *vmx)
 	vmcswrite(GUEST_CR4, getcr4() & CR4KERNEL);
 	vmcswrite(GUEST_CR0SHADOW, getcr0() & CR0KERNEL | 0x31);
 	vmcswrite(GUEST_CR4SHADOW, getcr4() & ~CR4VMXE & CR4KERNEL);
-	
+
 	vmcswrite(GUEST_IA32_PAT, 0x0007040600070406ULL);
 	vmcswrite(GUEST_IA32_EFER, 0);
-	
+
 	vmcswrite(GUEST_TRBASE, 0);
 	vmcswrite(GUEST_TRLIMIT, 0xffff);
 	vmcswrite(GUEST_TRPERM, (SEGTSS|SEGPL(0)|SEGP) >> 8 | 2);
 
 	vmcswrite(VM_EPTP, PADDR(vmx->pml4) | 3<<3);
-	vmx->vpid = 1;
+	vmx->vpid = ++vpidseq;
+	if(vmx->vpid == 0)
+		vmx->vpid = ++vpidseq;
 	vmcswrite(VM_VPID, vmx->vpid);
-	
+
 	vmcswrite(GUEST_RFLAGS, 2);
-	
+
 	vmx->onentry = FLUSHVPID | FLUSHEPT;
 
 	s = splhi();
@@ -1131,7 +1836,7 @@ vmcsinit(Vmx *vmx)
 #endif
 	fpinit();
 	fpsave(&vmx->fp);
-	vmx->xcr0 = m->xcr0 & 1;	/* x87 only */
+	vmx->xcr0 = m->xcr0 & 1;
 	splx(s);
 
 	memset(vmx->msrbits, -1, 4096);
@@ -1170,7 +1875,7 @@ vmxstart(Vmx *vmx)
 	vlong x;
 
 	putcr4(getcr4() | CR4VMXE);
-	putcr0(getcr0() | 0x20); /* set NE */
+	putcr0(getcr0() | 0x20);
 	cr = getcr0();
 	if(rdmsr(VMX_CR0_FIXED0, &msr) < 0)
 		error("rdmsr(VMX_CR0_FIXED0) failed");
@@ -1185,7 +1890,7 @@ vmxstart(Vmx *vmx)
 		error("rdmsr(VMX_CR4_FIXED1) failed");
 	if((cr & ~msr & ~msr2 | ~cr & msr & msr2) != 0)
 		error("invalid CR4 value");
-	
+
 	rdmsr(VMX_BASIC_MSR, &x);
 	qlock(vmxmach);
 	if(waserror()){
@@ -1224,7 +1929,7 @@ static void
 killcmds(Vmx *vmx, VmCmd *notme)
 {
 	VmCmd *p, *pn;
-	
+
 	for(p = vmx->postponed; p != nil; p = pn){
 		pn = p->next;
 		p->next = nil;
@@ -1249,32 +1954,51 @@ killcmds(Vmx *vmx, VmCmd *notme)
 }
 
 static int
-cmdquit(VmCmd *p, va_list va)
+cmdquit(VmCmd *p, va_list)
 {
 	Vmx *vmx;
-	
+	Vm *vm;
+	int i, last;
+
 	vmx = p->vmx;
 	vmx->state = VMXENDING;
 	killcmds(vmx, p);
 
-	cmdclearmeminfo(p, va);
-	
 	up->vmx = nil;
 	vmxprocrestore(up);
 	vmclear(PADDR(vmx->vmcs));
-	
+
 	qlock(vmxmach);
 	if(--vmxmach->vms == 0)
 		vmxoff();
 	qunlock(vmxmach);
-	
+
+	vm = vmx->vm;
+	lapregdel(&vmx->lap);
+	eptfree(vmx->pml4, 0);
+	qlock(vm);
+	vm->vcpu[vmx->vcpuno] = nil;
+	last = 1;
+	for(i = 0; i < MAXVCPU; i++)
+		if(vm->vcpu[i] != nil)
+			last = 0;
+	if(last){
+		while(vm->mem.next != &vm->mem)
+			vmmemremove(vm->mem.next);
+		vm->mem.next = &vm->mem;
+		vm->mem.prev = &vm->mem;
+	}
+	qunlock(vm);
+	if(decref(vm) == 0)
+		free(vm);
+
 	qlock(&vmxtablock);
 	if(moribund == vmx)
 		moribund = nil;
 	vmxtab[vmx->index] = nil;
 	qunlock(&vmxtablock);
 	free(vmx);
-	
+
 	cmdrelease(p, 0);
 	pexit(Equit, 1);
 }
@@ -1283,17 +2007,26 @@ static void
 processexit(Vmx *vmx)
 {
 	u32int reason;
-	
+
 	reason = vmcsread(VM_EXREASON);
 	if((reason & 1<<31) == 0)
 		switch(reason & 0xffff){
-		case 1: /* external interrupt */
-		case 3: /* INIT */
-		case 4: /* SIPI */
-		case 5: /* IO SMI */
-		case 6: /* SMI */
-		case 7: /* IRQ window */
-		case 8: /* NMI window */
+		case 28:
+			if(cr8hook(vmx))
+				return;
+			break;
+		case 31:
+		case 32:
+			if(msrhook(vmx))
+				return;
+			break;
+		case 1:
+		case 3:
+		case 4:
+		case 5:
+		case 6:
+		case 7:
+		case 8:
 			return;
 		}
 	vmx->state = VMXREADY;
@@ -1309,7 +2042,7 @@ cmdgetregs(VmCmd *cmd, va_list va)
 	uvlong val;
 	int s;
 	char *p;
-	
+
 	p0 = va_arg(va, char *);
 	e = va_arg(va, char *);
 	p = p0;
@@ -1353,7 +2086,7 @@ setregs(Vmx *vmx, char *p0, char rs, char *fs)
 			continue;
 		if(rc != 2)
 			error("wrong number of fields");
-		
+
 		for(r = guestregs; r < guestregs + nelem(guestregs); r++)
 			if(strcmp(r->name, f[0]) == 0)
 				break;
@@ -1372,7 +2105,7 @@ setregs(Vmx *vmx, char *p0, char rs, char *fs)
 		if(r->offset >= 0)
 			vmcswrite(r->offset, val);
 		else{
-			assert((u32int)~r->offset + sz <= sizeof(Vmx)); 
+			assert((u32int)~r->offset + sz <= sizeof(Vmx));
 			switch(sz){
 			case 1: *(u8int*)((u8int*)vmx + (u32int)~r->offset) = val; break;
 			case 2: *(u16int*)((u8int*)vmx + (u32int)~r->offset) = val; break;
@@ -1395,7 +2128,7 @@ static int
 cmdgetfpregs(VmCmd *cmd, va_list va)
 {
 	uchar *p;
-	
+
 	p = va_arg(va, uchar *);
 	memmove(p, &cmd->vmx->fp, sizeof(FPsave));
 	return sizeof(FPsave);
@@ -1407,7 +2140,7 @@ cmdsetfpregs(VmCmd *cmd, va_list va)
 	uchar *p;
 	ulong n;
 	vlong off;
-	
+
 	p = va_arg(va, uchar *);
 	n = va_arg(va, ulong);
 	off = va_arg(va, vlong);
@@ -1425,7 +2158,7 @@ cmdgo(VmCmd *cmd, va_list va)
 	int step;
 	char *r;
 	Vmx *vmx;
-	
+
 	vmx = cmd->vmx;
 	if(vmx->state != VMXREADY)
 		error("VM not ready");
@@ -1443,7 +2176,7 @@ static int
 cmdstop(VmCmd *cmd, va_list)
 {
 	Vmx *vmx;
-	
+
 	vmx = cmd->vmx;
 	if(vmx->state != VMXREADY && vmx->state != VMXRUNNING)
 		error("VM not ready or running");
@@ -1453,7 +2186,7 @@ cmdstop(VmCmd *cmd, va_list)
 
 static int
 cmdstatus(VmCmd *cmd, va_list va)
-{	
+{
 	kstrcpy(va_arg(va, char *), cmd->vmx->errstr, ERRMAX);
 	return cmd->vmx->state;
 }
@@ -1521,7 +2254,7 @@ static char *exitreasons[] = {
 	[62] "pmlfull",
 	[63] ".xsaves",
 	[64] ".xrstors",
-	
+
 };
 
 static char *except[] = {
@@ -1604,7 +2337,7 @@ eventparse(char *p, VmIntr *vi)
 {
 	char *q, *r;
 	int i;
-	
+
 	memset(vi, 0, sizeof(VmIntr));
 	q = nil;
 	kstrdup(&q, p);
@@ -1652,7 +2385,7 @@ static int
 cmdexcept(VmCmd *cp, va_list va)
 {
 	Vmx *vmx;
-	
+
 	vmx = cp->vmx;
 	if(cp->scratched)
 		error(Eintr);
@@ -1668,19 +2401,79 @@ cmdexcept(VmCmd *cp, va_list va)
 static int
 cmdirq(VmCmd *cmd, va_list va)
 {
-	char *p;
+	char *p, *q;
 	VmIntr vi;
 	Vmx *vmx;
-	
+	int v;
+
 	vmx = cmd->vmx;
 	p = va_arg(va, char *);
-	if(p == nil)
+	if(p == nil){
 		vmx->onentry &= ~POSTIRQ;
-	else{
-		eventparse(p, &vi);
-		vmx->irq = vi;
-		vmx->onentry |= POSTIRQ;
+		return 0;
 	}
+	if(strchr(p, ',') == nil && strchr(p, ' ') == nil && p[0] >= '0' && p[0] <= '9'){
+		v = strtoul(p, &q, 10);
+		if(*q == 0){
+			if(lapauth(vmx->vm))
+				lapdeliver(vmx, v);
+			else{
+				eventparse(p, &vi);
+				vmx->irq = vi;
+				vmx->onentry |= POSTIRQ;
+			}
+			return 0;
+		}
+	}
+	eventparse(p, &vi);
+	vmx->irq = vi;
+	vmx->onentry |= POSTIRQ;
+	return 0;
+}
+
+static int
+cmdspawn(VmCmd *cmd, va_list)
+{
+	Vmx *vmx, *n;
+	int i;
+
+	vmx = cmd->vmx;
+	for(i = 0; i < MAXVCPU; i++)
+		if(vmx->vm->vcpu[i] == nil)
+			break;
+	if(i == MAXVCPU)
+		error("too many vcpus");
+	n = vmxnew(vmx->vm);
+	return n->index;
+}
+
+static int
+cmdioapic(VmCmd *cmd, va_list va)
+{
+	Vmx *vmx;
+	Cmdbuf *cb;
+	u32int lo, hi;
+
+	vmx = cmd->vmx;
+	cb = va_arg(va, Cmdbuf *);
+	if(cb->nf < 2)
+		error(Ebadctl);
+	if(strcmp(cb->f[1], "w") == 0){
+		if(cb->nf != 4)
+			error(Ebadctl);
+		ioapicwreg(vmx->vm, strtoul(cb->f[2], nil, 0), strtoul(cb->f[3], nil, 0));
+	}else if(strcmp(cb->f[1], "pin") == 0){
+		if(cb->nf != 4)
+			error(Ebadctl);
+		ioapiplin(vmx->vm, strtoul(cb->f[2], nil, 0), strtoul(cb->f[3], nil, 0));
+	}else if(strcmp(cb->f[1], "ipi") == 0){
+		if(cb->nf != 4)
+			error(Ebadctl);
+		lo = strtoul(cb->f[2], nil, 0);
+		hi = strtoul(cb->f[3], nil, 0);
+		lapipi(vmx, lo, hi);
+	}else
+		error(Ebadctl);
 	return 0;
 }
 
@@ -1689,7 +2482,7 @@ cmdextrap(VmCmd *, va_list va)
 {
 	char *p, *q;
 	u32int v;
-	
+
 	p = va_arg(va, char *);
 	v = strtoul(p, &q, 0);
 	if(q == p || *q != 0)
@@ -1702,7 +2495,7 @@ static int
 gotcmd(void *vmxp)
 {
 	Vmx *vmx = vmxp;
-	return vmx->firstcmd != nil;
+	return vmx->firstcmd != nil || vmx->state == VMXRUNNING;
 }
 
 static void
@@ -1721,7 +2514,7 @@ static VmCmd **
 markppcmddone(VmCmd **pp)
 {
 	VmCmd *p;
-	
+
 	p = *pp;
 	if((p->flags & (CMDFFAIL|CMDFPOSTP)) == CMDFPOSTP)
 		return &p->next;
@@ -1732,12 +2525,11 @@ markppcmddone(VmCmd **pp)
 	return pp;
 }
 
-
 static void
 runcmd(Vmx *vmx)
 {
 	VmCmd *p, **pp;
-	
+
 	for(pp = &vmx->postponed; p = *pp, p != nil; ){
 		if(waserror()){
 			kstrcpy(p->errstr, up->errstr, ERRMAX);
@@ -1779,7 +2571,7 @@ runcmd(Vmx *vmx)
 static void
 vmxproc(void *vmxp)
 {
-	int init, rc, x, useend;
+	int init, rc, x, useend, postex;
 	u32int procbctls, defprocbctls;
 	u64int start, end, adj;
 	vlong v;
@@ -1806,16 +2598,39 @@ vmxproc(void *vmxp)
 		runcmd(vmx);
 		if(vmx->state == VMXRUNNING){
 			procbctls = defprocbctls;
+			if((vmx->onentry & REBUILD) != 0){
+				VmMem *mp;
+				Vm *vm;
+
+				eptfree(vmx->pml4, 0);
+				vm = vmx->vm;
+				qlock(vm);
+				for(mp = vm->mem.next; mp != &vm->mem; mp = mp->next)
+					if(mp->seg != nil)
+						epttranslate(vmx, mp, mp->end);
+				qunlock(vm);
+				vmx->onentry &= ~REBUILD;
+			}
+			if((vmx->onentry & LAPRESET) != 0){
+				vmx->onentry &= ~LAPRESET;
+				vmx->onentry &= ~LAPSIPA;
+				vcpuinit(vmx);
+			}
+			if((vmx->onentry & LAPSIPA) != 0){
+				vmx->onentry &= ~LAPSIPA;
+				vcpusipi(vmx);
+			}
 			if((vmx->onentry & STEP) != 0)
 				defprocbctls |= PROCB_MONTRAP;
-			if((vmx->onentry & POSTEX) != 0){
+			postex = (vmx->onentry & POSTEX) != 0;
+			if(postex){
 				vmcswrite(VMENTRY_INTRINFO, vmx->exc.info);
 				vmcswrite(VMENTRY_INTRCODE, vmx->exc.code);
 				vmcswrite(VMENTRY_INTRILEN, vmx->exc.ilen);
 				vmx->onentry &= ~POSTEX;
 			}
 			if((vmx->onentry & POSTIRQ) != 0 && (vmx->onentry & STEP) == 0){
-				if((vmx->onentry & POSTEX) == 0 && (vmcsread(GUEST_RFLAGS) & 1<<9) != 0 && (vmcsread(GUEST_CANINTR) & 3) == 0){
+				if(!postex && (vmcsread(GUEST_RFLAGS) & 1<<9) != 0 && (vmcsread(GUEST_CANINTR) & 3) == 0){
 					vmcswrite(VMENTRY_INTRINFO, vmx->irq.info);
 					vmcswrite(VMENTRY_INTRCODE, vmx->irq.code);
 					vmcswrite(VMENTRY_INTRILEN, vmx->irq.ilen);
@@ -1825,6 +2640,8 @@ vmxproc(void *vmxp)
 				}else
 					procbctls |= PROCB_IRQWIN;
 			}
+			if(!postex && (vmx->onentry & STEP) == 0)
+				lapinject(vmx, &procbctls);
 			if((vmx->onentry & FLUSHVPID) != 0){
 				if(invvpid(INVLOCAL, vmx->vpid, 0) < 0)
 					error("invvpid failed");
@@ -1837,7 +2654,7 @@ vmxproc(void *vmxp)
 			}
 			vmcswrite(PROCB_CTLS, procbctls);
 			vmx->got &= ~GOTEXIT;
-			
+
 			x = splhi();
 			if(sizeof(uintptr) == 8){
 				rdmsr(FSbase, &v);
@@ -1886,7 +2703,7 @@ vmxproc(void *vmxp)
 }
 
 enum {
-	/* Qdir */
+
 	Qclone = 1,
 };
 
@@ -1917,6 +2734,9 @@ enum {
 	CMexc,
 	CMirq,
 	CMextrap,
+	CMspawn,
+	CMioapic,
+	CMipi,
 };
 
 static Cmdtab vmxctlmsg[] = {
@@ -1927,6 +2747,9 @@ static Cmdtab vmxctlmsg[] = {
 	CMexc,		"exc",		2,
 	CMirq,		"irq",		0,
 	CMextrap,	"extrap",	2,
+	CMspawn,	"spawn",	1,
+	CMioapic,	"ioapic",	0,
+	CMipi,		"ipi",		0,
 };
 
 enum { AUXSIZE = 4096 };
@@ -1940,7 +2763,7 @@ vmxlook(vlong n)
 		return nil;
 	return vmxtab[n];
 }
-#define QIDPATH(q,e) ((q) + 1 << 8 | (e)) 
+#define QIDPATH(q,e) ((q) + 1 << 8 | (e))
 #define SLOT(q) ((vlong)((q).path >> 8) - 1)
 #define FILE(q) ((int)(q).path & 0xff)
 static Vmx *
@@ -1978,7 +2801,7 @@ vmxcmd(Vmx *vmx, int (*f)(VmCmd *, va_list), ...)
 	cmd.errstr = up->errstr;
 	cmd.cmd = f;
 	va_start(cmd.va, f);
-	 
+
 	ilock(&vmx->cmdlock);
 	if(vmx->state == VMXENDING){
 		iunlock(&vmx->cmdlock);
@@ -1987,7 +2810,7 @@ vmxcmd(Vmx *vmx, int (*f)(VmCmd *, va_list), ...)
 	*vmx->lastcmd = &cmd;
 	vmx->lastcmd = &cmd.next;
 	iunlock(&vmx->cmdlock);
-	
+
 	while(waserror())
 		cmd.scratched = 1;
 	wakeup(&vmx->cmdwait);
@@ -2003,12 +2826,13 @@ vmxcmd(Vmx *vmx, int (*f)(VmCmd *, va_list), ...)
 }
 
 static Vmx *
-vmxnew(void)
+vmxnew(Vm *sh)
 {
 	Vmx *vmx;
 	Vmx **newtab;
+	Vm *vm;
 	int i, mi, mv;
-	
+
 	vmx = mallocalign(sizeof(Vmx), 4096, 0, 0);
 	if(waserror()){
 
@@ -2018,10 +2842,31 @@ vmxnew(void)
 	memset(vmx, 0, sizeof(Vmx));
 	vmx->state = VMXINIT;
 	vmx->lastcmd = &vmx->firstcmd;
-	vmx->mem.next = &vmx->mem;
-	vmx->mem.prev = &vmx->mem;
 	vmx->index = -1;
-	
+	if(sh == nil){
+		vm = smalloc(sizeof(Vm));
+		vm->mem.next = &vm->mem;
+		vm->mem.prev = &vm->mem;
+		ioapicreset(&vm->ioapic);
+	}else
+		vm = sh;
+	vmx->vm = vm;
+	incref(vm);
+	qlock(vm);
+	for(i = 0; i < MAXVCPU; i++)
+		if(vm->vcpu[i] == nil){
+			vm->vcpu[i] = vmx;
+			vmx->vcpuno = i;
+			break;
+		}
+	qunlock(vm);
+	if(i == MAXVCPU)
+		error("too many vcpus");
+	lapreset(&vmx->lap, vmx->vcpuno);
+	lapregadd(&vmx->lap);
+	if(sh != nil)
+		vmx->onentry |= REBUILD;
+
 	eqlock(&vmxtablock);
 	if(waserror()){
 		if(vmx->index >= 0)
@@ -2064,7 +2909,7 @@ void
 vmxshutdown(void)
 {
 	int i;
-	
+
 	for(i = 0; i < nvmxtab; i++)
 		if(vmxtab[i] != nil)
 			vmxcmd(vmxtab[i], cmdquit);
@@ -2133,7 +2978,7 @@ static int
 vmxstat(Chan *c, uchar *dp, int n)
 {
 	int rc;
-	
+
 	eqlock(&vmxtablock);
 	if(waserror()){
 		qunlock(&vmxtablock);
@@ -2154,7 +2999,7 @@ vmxopen(Chan* c, int omode)
 	if(c->qid.path == Qclone){
 		if(!iseve())
 			error(Eperm);
-		vmx = vmxnew();
+		vmx = vmxnew(nil);
 		c->qid.path = QIDPATH(vmx->index, Qctl);
 	}
 	eqlock(&vmxtablock);
@@ -2213,7 +3058,6 @@ vmxclose(Chan *ch)
 		vmxclunk(ch);
 }
 
-
 static long
 vmxread(Chan* c, void* a, long n, vlong off)
 {
@@ -2246,7 +3090,7 @@ vmxread(Chan* c, void* a, long n, vlong off)
 	case Qctl:
 		{
 			char buf[20];
-			
+
 			sprint(buf, "%d", vmx->index);
 			return readstr(off, a, n, buf);
 		}
@@ -2263,7 +3107,7 @@ vmxread(Chan* c, void* a, long n, vlong off)
 			char buf[ERRMAX+128];
 			char errbuf[ERRMAX];
 			int status;
-			
+
 			status = vmx->state;
 			if(status == VMXDEAD){
 				vmxcmd(vmx, cmdstatus, errbuf);
@@ -2277,7 +3121,7 @@ vmxread(Chan* c, void* a, long n, vlong off)
 	case Qwait:
 		{
 			char buf[512];
-			
+
 			rc = vmxcmd(vmx, cmdwait, buf, buf + sizeof(buf));
 			if(rc > n)
 				rc = n;
@@ -2288,7 +3132,7 @@ vmxread(Chan* c, void* a, long n, vlong off)
 	case Qfpregs:
 		{
 			char buf[sizeof(FPsave)];
-			
+
 			vmxcmd(vmx, cmdgetfpregs, buf);
 			if(n < 0 || off < 0 || off >= sizeof(buf))
 				n = 0;
@@ -2390,6 +3234,13 @@ vmxwrite(Chan* c, void* a, long n, vlong off)
 			poperror();
 			free(s);
 			break;
+		case CMspawn:
+			vmxcmd(vmx, cmdspawn);
+			break;
+		case CMioapic:
+		case CMipi:
+			vmxcmd(vmx, cmdioapic, cb);
+			break;
 
 		default:
 			error(Egreg);
@@ -2415,7 +3266,7 @@ vmxwrite(Chan* c, void* a, long n, vlong off)
 	case Qfpregs:
 		{
 			char buf[sizeof(FPsave)];
-			
+
 			if(n > sizeof(FPsave))
 				n = sizeof(FPsave);
 			memmove(buf, a, n);
@@ -2431,7 +3282,7 @@ vmxwrite(Chan* c, void* a, long n, vlong off)
 Dev vmxdevtab = {
 	'X',
 	"vmx",
-	
+
 	vmxreset,
 	devinit,
 	devshutdown,
@@ -2449,68 +3300,7 @@ Dev vmxdevtab = {
 	devwstat,
 };
 
-/*
- * AMD SVM backend (roadmap 1.5).  Machines that ship amdgpu are usually
- * AMD, where the same #X interface is served through VMCB/VMRUN instead of
- * VMCS/VMLAUNCH.  Detection is CPUID Fn8000_0001:ECX[2]; enabling sets
- * EFER.SVME.  The VMCB holds the control area, the guest save area and the
- * host save area that VMRUN writes on entry.  Field offsets follow the AMD
- * APM vol. 2 layout and should be re-checked against a printed copy before
- * real hardware bring-up.
- */
 extern int svmvmrun(Ureg *, uvlong);
-
-enum {
-	MSR_EFER	= 0xC0000080,
-	MSR_VM_HSAVE_PA	= 0xC0010118,
-	EFERSVME	= 1<<12,
-
-	/* VMCB control area (AMD APM vol. 2; verified against Linux
-	 * arch/x86/include/asm/svm.h) */
-	VMCB_IOPM	= 0x040,	/* u64 */
-	VMCB_MSRPM	= 0x048,	/* u64 */
-	VMCB_ASID	= 0x058,	/* u32 */
-	VMCB_TLBCTL	= 0x05C,	/* u8 */
-	VMCB_INTCTL	= 0x060,	/* u32 */
-	VMCB_EXITCODE	= 0x070,	/* u64 */
-	VMCB_EXITINFO1	= 0x078,	/* u64 */
-	VMCB_EXITINFO2	= 0x080,	/* u64 */
-	VMCB_EXITINTINF	= 0x088,	/* u32 */
-
-	/* VMCB state save area at 0x400: guest state before VMRUN and after
-	 * #VMEXIT; the host state goes to the separate page whose physical
-	 * address is written to MSR VM_HSAVE_PA */
-	VMCB_SAVE	= 0x400,
-	VMCB_CPL	= VMCB_SAVE+0x0CB,
-	VMCB_EFER	= VMCB_SAVE+0x0D0,
-	VMCB_CR4	= VMCB_SAVE+0x150,
-	VMCB_CR3	= VMCB_SAVE+0x158,
-	VMCB_CR0	= VMCB_SAVE+0x160,
-	VMCB_DR7	= VMCB_SAVE+0x168,
-	VMCB_RFLAGS	= VMCB_SAVE+0x178,
-	VMCB_RIP	= VMCB_SAVE+0x180,
-	VMCB_RSP	= VMCB_SAVE+0x1D8,
-	VMCB_RAX	= VMCB_SAVE+0x1F8,
-	VMCB_CR2	= VMCB_SAVE+0x240,
-	VMCB_G_PAT	= VMCB_SAVE+0x268,
-
-	/* #VMEXIT codes and their VT-x exit-reason equivalents; the user
-	 * side (x86.c) switches on the VT-x numbers, so the exitreason
-	 * regs field translates */
-	SVMEX_INTR	= 0x60,
-	SVMEX_CPUID	= 0x72,
-	SVMEX_VMMCALL	= 0x73,
-	SVMEX_IOIO	= 0x7B,
-	SVMEX_MSR	= 0x7C,
-	SVMEX_NPF	= 0x400,
-
-	VMX_EXINTR	= 1,
-	VMX_CPUID	= 10,
-	VMX_VMCALL	= 18,
-	VMX_IOIO	= 30,
-	VMX_MSR		= 31,
-	VMX_EPTVIOL	= 48,
-};
 
 static void svmprocinit(Vmx *);
 
@@ -2523,7 +3313,7 @@ svmdetect(void)
 	if(regs[0] < 0x80000001)
 		return -1;
 	cpuid(0x80000001, 0, regs);
-	if((regs[2] & 1<<2) == 0)	/* ECX.SVM */
+	if((regs[2] & 1<<2) == 0)
 		return -1;
 	gotsvm = 1;
 	return 0;
@@ -2537,14 +3327,10 @@ svmenable(void)
 	rdmsr(MSR_EFER, &efer);
 	if((efer & EFERSVME) == 0)
 		wrmsr(MSR_EFER, efer | EFERSVME);
-	/* one host save page per core, pointed at by MSR VM_HSAVE_PA; the
-	 * write happens on every run so a proc that migrated between cores
-	 * since the last VMRUN still finds its MSR set */
+
 	wrmsr(MSR_VM_HSAVE_PA, PADDR(vmxmach->hsave));
 }
 
-/* read and write VMCB fields of arbitrary width (the layout is byte
- * granular, unlike VMCS, which encodes field width in the address) */
 static u64int
 svmget64(Vmx *v, u32int off)
 {
@@ -2560,11 +3346,6 @@ svmput64(Vmx *v, u32int off, u64int val)
 	memmove(v->vmcs + off, &val, 8);
 }
 
-/* translation of the VMCS field encodes the regs file uses into VMCB
- * offsets; the segment field groups are regular, so they are computed.
- * VMX and VMCB segment attribute layouts match in bits 0..15 (type, S,
- * DPL, P, AVL, L, DB, G); the VMX "unusable" bit is dropped on the way
- * in, an attribute of 0 marks the segment not present for SVM */
 static int
 svmsegidx(u32int addr)
 {
@@ -2579,8 +3360,6 @@ svmsegidx(u32int addr)
 	return -1;
 }
 
-/* VMX selector order ES CS SS DS FS GS LDTR TR maps onto the VMCB save
- * area segment order ES CS SS DS FS GS GDTR LDTR IDTR TR */
 static int svmsegmap[8] = {0, 1, 2, 3, 4, 5, 7, 10};
 
 static u32int
@@ -2589,63 +3368,128 @@ svmsegoff(int i)
 	return VMCB_SAVE + svmsegmap[i] * 16;
 }
 
+static int
+svmioilen(Vmx *v)
+{
+	uvlong *e, pa, rip;
+	uchar *p, c;
+	int n;
+
+	rip = svmget64(v, VMCB_RIP);
+	if(v->pml4 == nil)
+		return 0;
+	e = eptwalk(v, rip);
+	if(e == nil || (*e & 1) == 0)
+		return 0;
+	pa = *e & ~0xfffULL;
+	p = KADDR(pa);
+	p += rip & 0xfff;
+	for(n = 0; n < 15 && (rip & 0xfff) + n < BY2PG; n++){
+		c = p[n];
+		if(c == 0x66 || c == 0x67 || c == 0xf2 || c == 0xf3 || c == 0x2e || c == 0x36 || c == 0x3e || c == 0x26 || c == 0x64 || c == 0x65 || c >= 0x40 && c <= 0x4f)
+			continue;
+		if(c == 0xe4 || c == 0xe5 || c == 0xe6 || c == 0xe7)
+			return n + 2;
+		return n + 1;
+	}
+	return 0;
+}
+
 static u64int
 svmcsread(u32int addr)
 {
 	Vmx *v;
-	int i;
+	u64int i, e;
+	int j;
 
 	v = vmxmach->active;
 	if(v == nil)
 		return 0;
 	switch(addr){
-	case GUEST_RIP:	return svmget64(v, VMCB_RIP);
-	case GUEST_RSP:	return svmget64(v, VMCB_RSP);
+	case GUEST_RIP: return svmget64(v, VMCB_RIP);
+	case GUEST_RSP: return svmget64(v, VMCB_RSP);
 	case GUEST_RFLAGS:	return svmget64(v, VMCB_RFLAGS);
-	case GUEST_CR0:	return svmget64(v, VMCB_CR0);
-	case GUEST_CR3:	return svmget64(v, VMCB_CR3);
-	case GUEST_CR4:	return svmget64(v, VMCB_CR4);
+	case GUEST_CR0: return svmget64(v, VMCB_CR0);
+	case GUEST_CR3: return svmget64(v, VMCB_CR3);
+	case GUEST_CR4: return svmget64(v, VMCB_CR4);
 	case GUEST_IA32_EFER:	return svmget64(v, VMCB_EFER);
 	case GUEST_IA32_PAT:	return svmget64(v, VMCB_G_PAT);
-	case GUEST_DR7:	return svmget64(v, VMCB_DR7);
+	case GUEST_DR7: return svmget64(v, VMCB_DR7);
 	case GUEST_GDTRBASE:	return svmget64(v, svmsegoff(6) + 8);
 	case GUEST_IDTRBASE:	return svmget64(v, svmsegoff(8) + 8);
 	case GUEST_GDTRLIMIT:	return svmget64(v, svmsegoff(6) + 4) & 0xffffffff;
 	case GUEST_IDTRLIMIT:	return svmget64(v, svmsegoff(8) + 4) & 0xffffffff;
 	case GUEST_CR0SHADOW:
 	case GUEST_CR4SHADOW:
-		/* VMX keeps a shadow CR with the kernel-hidden bits; SVM has
-		 * no such split, report the real register */
 		return svmcsread(addr == GUEST_CR0SHADOW ? GUEST_CR0 : GUEST_CR4);
 	case GUEST_CR0MASK:
 	case GUEST_CR4MASK:
-		/* no hidden-bit masking on SVM */
 		return 0;
 	case VM_EXREASON:
-		/* translate the #VMEXIT code into the VT-x number the user
-		 * side switches on */
 		i = svmget64(v, VMCB_EXITCODE);
 		switch(i){
-		case SVMEX_INTR:	return VMX_EXINTR;
+		case SVMEX_INTR:
+		case SVMEX_VINTR:	return VMX_EXINTR;
+		case SVMEX_HLT: return VMX_HLT;
 		case SVMEX_CPUID:	return VMX_CPUID;
 		case SVMEX_VMMCALL:	return VMX_VMCALL;
 		case SVMEX_IOIO:	return VMX_IOIO;
-		case SVMEX_MSR:	return VMX_MSR;
-		case SVMEX_NPF:	return VMX_EPTVIOL;
+		case SVMEX_MSR: return (svmget64(v, VMCB_EXITINFO1) & 1) != 0 ? VMX_MSRW : VMX_MSR;
+		case SVMEX_CR8RD:
+		case SVMEX_CR8WR:	return VMX_MOVCR;
+		case SVMEX_NPF: return VMX_EPTVIOL;
 		}
 		return i;
 	case VM_EXINTRINFO:
 		return svmget64(v, VMCB_EXITINTINF) & 0xffffffff;
+	case VM_EXQUALIF:
+		i = svmget64(v, VMCB_EXITCODE);
+		e = svmget64(v, VMCB_EXITINFO1);
+		switch(i){
+		case SVMEX_IOIO:
+			return (u32int)(e & 0xffff0000) | (e & 0xf) | (e >> 1 & 0x70);
+		case SVMEX_MSR:
+		case SVMEX_NPF:
+			return e & 0xffffffff;
+		case SVMEX_CR8RD:
+			return 8 | 1<<4;
+		case SVMEX_CR8WR:
+			return 8;
+		}
+		return 0;
+	case VM_EXINSTRLEN:
+		i = svmget64(v, VMCB_EXITCODE);
+		switch(i){
+		case SVMEX_IOIO:
+			if((svmget64(v, VMCB_EXITINFO1) & 1<<5) != 0)
+				return svmioilen(v);
+			return svmget64(v, VMCB_EXITINFO2) - svmget64(v, VMCB_RIP);
+		case SVMEX_MSR:
+		case SVMEX_CPUID:
+		case SVMEX_VMMCALL:
+		case SVMEX_HLT:
+		case SVMEX_CR8RD:
+		case SVMEX_CR8WR:
+			return svmget64(v, VMCB_EXITINFO2) - svmget64(v, VMCB_RIP);
+		}
+		return 0;
+	case VM_EXINSTRINFO:
+		if(svmget64(v, VMCB_EXITCODE) == SVMEX_IOIO){
+			e = svmget64(v, VMCB_EXITINFO1);
+			i = (svmget64(v, VMCB_EFER) >> 10 & 1) != 0 ? 2 : 1;
+			return i << 7 | (e >> 8 & 7) << 15;
+		}
+		return 0;
 	}
-	i = svmsegidx(addr);
-	if(i >= 0){
+	j = svmsegidx(addr);
+	if(j >= 0){
 		if(addr >= GUEST_ES && addr <= GUEST_TR)
-			return svmget64(v, svmsegoff(i)) & 0xffff;
+			return svmget64(v, svmsegoff(j)) & 0xffff;
 		if(addr >= GUEST_ESLIMIT && addr <= GUEST_TRLIMIT)
-			return svmget64(v, svmsegoff(i) + 4) & 0xffffffff;
+			return svmget64(v, svmsegoff(j) + 4) & 0xffffffff;
 		if(addr >= GUEST_ESPERM && addr <= GUEST_TRPERM)
-			return svmget64(v, svmsegoff(i) + 2) & 0xffff;
-		return svmget64(v, svmsegoff(i) + 8);	/* base */
+			return svmget64(v, svmsegoff(j) + 2) & 0xffff;
+		return svmget64(v, svmsegoff(j) + 8);
 	}
 	return 0;
 }
@@ -2661,15 +3505,15 @@ svmcswrite(u32int addr, u64int val)
 	if(v == nil)
 		return 0;
 	switch(addr){
-	case GUEST_RIP:	svmput64(v, VMCB_RIP, val);	return 0;
-	case GUEST_RSP:	svmput64(v, VMCB_RSP, val);	return 0;
+	case GUEST_RIP: svmput64(v, VMCB_RIP, val);	return 0;
+	case GUEST_RSP: svmput64(v, VMCB_RSP, val);	return 0;
 	case GUEST_RFLAGS:	svmput64(v, VMCB_RFLAGS, val);	return 0;
-	case GUEST_CR0:	svmput64(v, VMCB_CR0, val);	return 0;
-	case GUEST_CR3:	svmput64(v, VMCB_CR3, val);	return 0;
-	case GUEST_CR4:	svmput64(v, VMCB_CR4, val);	return 0;
+	case GUEST_CR0: svmput64(v, VMCB_CR0, val);	return 0;
+	case GUEST_CR3: svmput64(v, VMCB_CR3, val);	return 0;
+	case GUEST_CR4: svmput64(v, VMCB_CR4, val);	return 0;
 	case GUEST_IA32_EFER:	svmput64(v, VMCB_EFER, val);	return 0;
 	case GUEST_IA32_PAT:	svmput64(v, VMCB_G_PAT, val);	return 0;
-	case GUEST_DR7:	svmput64(v, VMCB_DR7, val);	return 0;
+	case GUEST_DR7: svmput64(v, VMCB_DR7, val);	return 0;
 	case GUEST_GDTRBASE:	svmput64(v, svmsegoff(6) + 8, val);	return 0;
 	case GUEST_IDTRBASE:	svmput64(v, svmsegoff(8) + 8, val);	return 0;
 	case GUEST_GDTRLIMIT:
@@ -2682,6 +3526,33 @@ svmcswrite(u32int addr, u64int val)
 	case GUEST_CR4SHADOW:
 	case GUEST_CR0MASK:
 	case GUEST_CR4MASK:
+		return 0;
+	case PROCB_CTLS:
+		o = svmget64(v, VMCB_INTERCEPT3);
+		if((val & PROCB_IRQWIN) != 0)
+			o |= 1<<4;
+		else
+			o &= ~(1<<4);
+		memmove(v->vmcs + VMCB_INTERCEPT3, &o, 4);
+		return 0;
+	case EXC_BITMAP:
+		memmove(v->vmcs + VMCB_INTERCEPTEXC, &val, 4);
+		return 0;
+	case VMENTRY_INTRINFO:
+		o = 0;
+		if((val & 1<<31) != 0){
+			o = 1<<31;
+			o |= val & 0xff;
+			o |= (val >> 8 & 7) << 8;
+			if((val & 1<<11) != 0)
+				o |= 1<<15;
+		}
+		memmove(v->vmcs + VMCB_INTCTL, &o, 4);
+		return 0;
+	case VMENTRY_INTRCODE:
+		o = svmget64(v, VMCB_INTCTL);
+		o = o & 0xffff | (val & 0xffffffff) << 16;
+		memmove(v->vmcs + VMCB_INTCTL, &o, 4);
 		return 0;
 	}
 	i = svmsegidx(addr);
@@ -2697,39 +3568,45 @@ svmcswrite(u32int addr, u64int val)
 			return 0;
 		}
 		if(addr >= GUEST_ESPERM && addr <= GUEST_TRPERM){
-			/* keep the u16 attribute; drop VMX-specific bits above 15 */
+
 			o = svmget64(v, svmsegoff(i));
 			o = o & ~0xffff0000ULL | ((val & 0xffff) << 16);
 			svmput64(v, svmsegoff(i), o);
 			return 0;
 		}
-		svmput64(v, svmsegoff(i) + 8, val);	/* base */
+		svmput64(v, svmsegoff(i) + 8, val);
 		return 0;
 	}
 	return 0;
 }
 
-/* initial 64-bit flat guest state; the userland side fine-tunes it
- * through the regs file.  All-zero IOPM and MSRPM mean every IO port
- * and MSR read/write exits, which is what the userland emulator wants. */
 static void
 svmprocinit(Vmx *v)
 {
-	u32int i;
+	u32int i, x;
 	u64int segoff;
 
 	memset(v->vmcs, 0, sizeof v->vmcs);
 	if(svmiopm == nil){
 		svmiopm = mallocalign(16384, BY2PG, 0, 0);
-		svmsrpm = mallocalign(8192, BY2PG, 0, 0);
+		svmsrpm = mallocalign(12288, BY2PG, 0, 0);
 	}
+	memset(svmiopm, -1, 12288);
+	memset(svmsrpm, -1, 12288);
 	svmput64(v, VMCB_IOPM, PADDR(svmiopm));
 	svmput64(v, VMCB_MSRPM, PADDR(svmsrpm));
 	svmput64(v, VMCB_ASID, 1);
 	svmput64(v, VMCB_TLBCTL, 0);
 	svmput64(v, VMCB_INTCTL, 0);
+	x = 1<<8 | 1<<24;
+	memmove(v->vmcs + VMCB_INTERCEPT_CR, &x, 4);
+	x = 1<<1 | 1<<18;
+	memmove(v->vmcs + VMCB_INTERCEPTEXC, &x, 4);
+	x = 1<<4 | 1<<24 | 1<<27 | 1<<28 | 1<<29;
+	memmove(v->vmcs + VMCB_INTERCEPT3, &x, 4);
+	x = 1<<30;
+	memmove(v->vmcs + VMCB_INTERCEPT4, &x, 4);
 
-	/* flat segments: selector | attribute | limit | base per 16 bytes */
 	for(i = 0; i < 6; i++){
 		segoff = svmsegoff(i);
 		svmput64(v, segoff, (i == 0 ? 0x08 : 0x10)
@@ -2737,13 +3614,13 @@ svmprocinit(Vmx *v)
 			| 0xffffffffULL << 32);
 		svmput64(v, segoff + 8, 0);
 	}
-	svmput64(v, svmsegoff(6), 0xffffffffULL << 32);	/* GDTR: limit -1, base 0 */
-	svmput64(v, svmsegoff(8), 0xffffffffULL << 32);	/* IDTR */
+	svmput64(v, svmsegoff(6), 0xffffffffULL << 32);
+	svmput64(v, svmsegoff(8), 0xffffffffULL << 32);
 	svmput64(v, VMCB_CPL, 0);
 	svmput64(v, VMCB_G_PAT, 0x0007040600070406ULL);
-	svmput64(v, VMCB_EFER, 1<<10 | 1<<11);	/* LME | LMA */
-	svmput64(v, VMCB_CR0, 0x80000011);	/* PG CD NW ET */
-	svmput64(v, VMCB_CR4, 1<<5 | 1<<9);	/* PAE PGE */
+	svmput64(v, VMCB_EFER, 1<<10 | 1<<11);
+	svmput64(v, VMCB_CR0, 0x80000011);
+	svmput64(v, VMCB_CR4, 1<<5 | 1<<9);
 	svmput64(v, VMCB_RFLAGS, 0x202);
 	svmput64(v, VMCB_DR7, 0x400);
 }
@@ -2753,13 +3630,14 @@ svmrun(Vmx *v)
 {
 	int rc;
 
-	if(!v->launched)
+	if(!v->svminit){
 		svmprocinit(v);
+		v->svminit = 1;
+	}
 	svmenable();
 	rc = svmvmrun(&v->ureg, PADDR(v->vmcs));
 	v->launched = 1;
-	/* the CR2 that a nested page fault stored in the VMCB is what the
-	 * userland emulator sees through the cr2 regs field */
+
 	v->cr2 = svmget64(v, VMCB_CR2);
 	return rc;
 }

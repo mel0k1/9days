@@ -325,7 +325,14 @@ rdwrmsr(ExitInfo *ei)
 	case 0x1A0: /* IA32_MISC_ENABLE */
 		if(rd) val = msr.miscen;
 		break;
+	case 0x1b: /* IA32_APIC_BASE */
+		val = reapicmsr(rd, cx, val);
+		break;
 	default:
+		if(cx >= 0x800 && cx <= 0x8ff){ /* x2APIC MSR range */
+			val = reapicmsr(rd, cx, val);
+			break;
+		}
 		if(rd){
 			vmdebug("read from unknown MSR %#ux ignored", cx);
 			val = 0;

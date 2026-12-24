@@ -16,6 +16,9 @@ void vmerror(char *, ...);
 #define vmdebug if(!debug) {} else vmerror
 int ctl(char *, ...);
 void registermmio(uvlong, uvlong, uvlong (*)(int, uvlong, uvlong));
+void reapicinit(void);
+uvlong reapicmsr(int, u32int, uvlong);
+void reapicirqack(int);
 void irqline(int, int);
 void irqack(int);
 void postexc(char *, vlong);

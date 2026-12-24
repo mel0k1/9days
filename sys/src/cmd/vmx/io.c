@@ -244,7 +244,11 @@ irqack(int n)
 {
 	Pic *p;
 	extern int nextexit;
-	
+
+	if(n >= 16){ /* APIC vector */
+		reapicirqack(n);
+		return;
+	}
 	irqactive = -1;
 	if((n & ~7) == pic[0].base)
 		p = &pic[0];

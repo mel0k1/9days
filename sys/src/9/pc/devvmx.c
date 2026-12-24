@@ -299,6 +299,7 @@ struct Vmx {
 		VMXINIT,
 		VMXREADY,
 		VMXRUNNING,
+		VMXHALT,
 		VMXDEAD,
 		VMXENDING,
 	} state;
@@ -365,6 +366,7 @@ static char *statenames[] = {
 	[VMXINIT] "init",
 	[VMXREADY] "ready",
 	[VMXRUNNING] "running",
+	[VMXHALT] "halt",
 	[VMXDEAD] "dead",
 	[VMXENDING]"ending"
 };
@@ -871,7 +873,38 @@ lapdeliver(Vmx *t, int vec)
 	ilock(a);
 	if(a->en && (a->spiv & 1<<8) != 0)
 		a->irr[vec >> 5] |= 1 << (vec & 31);
+	if(t->state == VMXHALT && vec >> 4 > a->tpr >> 4){
+		t->state = VMXRUNNING;
+		wakeup(&t->cmdwait);
+	}
 	iunlock(a);
+}
+
+static int
+lappable(Vmx *v)
+{
+	GLapic *a;
+	u32int x;
+	int i, m, r;
+
+	a = &v->lap;
+	if(!lapauth(v->vm) || !a->en || (a->spiv & 1<<8) == 0)
+		return 0;
+	r = 0;
+	ilock(a);
+	for(i = 7; i >= 0 && r == 0; i--){
+		x = a->irr[i] & ~a->isr[i];
+		if(x == 0)
+			continue;
+		for(m = 31; m >= 0; m--)
+			if((x >> m & 1) != 0){
+				if((i<<5 | m) >= 16 && (i<<5 | m) >> 4 > a->tpr >> 4)
+					r = 1;
+				break;
+			}
+	}
+	iunlock(a);
+	return r;
 }
 
 static int
@@ -1147,7 +1180,10 @@ ioapicdeliver(Vm *vm, u64int rte)
 			t->irq.code = 0;
 			t->irq.ilen = 0;
 			t->onentry |= POSTIRQ;
-			wakeup(&t->cmdwait);
+			if(t->state == VMXHALT){
+				t->state = VMXRUNNING;
+				wakeup(&t->cmdwait);
+			}
 		}
 	}
 }
@@ -2028,6 +2064,10 @@ processexit(Vmx *vmx)
 		case 7:
 		case 8:
 			return;
+		case 12:
+			if((vmx->onentry & (POSTEX|POSTIRQ)) == 0 && !lappable(vmx))
+				vmx->state = VMXHALT;
+			return;
 		}
 	vmx->state = VMXREADY;
 	vmx->got |= GOTEXIT;
@@ -2421,6 +2461,10 @@ cmdirq(VmCmd *cmd, va_list va)
 				eventparse(p, &vi);
 				vmx->irq = vi;
 				vmx->onentry |= POSTIRQ;
+				if(vmx->state == VMXHALT){
+					vmx->state = VMXRUNNING;
+					wakeup(&vmx->cmdwait);
+				}
 			}
 			return 0;
 		}
@@ -2428,6 +2472,10 @@ cmdirq(VmCmd *cmd, va_list va)
 	eventparse(p, &vi);
 	vmx->irq = vi;
 	vmx->onentry |= POSTIRQ;
+	if(vmx->state == VMXHALT){
+		vmx->state = VMXRUNNING;
+		wakeup(&vmx->cmdwait);
+	}
 	return 0;
 }
 

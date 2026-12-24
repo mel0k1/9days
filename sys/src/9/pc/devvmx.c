@@ -1848,7 +1848,10 @@ vmxproc(void *vmxp)
 				cycles(&adj);
 				adj -= start;
 			}
-			rc = vmlaunch(&vmx->ureg, vmx->launched);
+			if(gotsvm || svmdetect() == 0)
+				rc = svmrun(vmx);
+			else
+				rc = vmlaunch(&vmx->ureg, vmx->launched);
 			cycles(&end);
 			useend = vmx->procbctls & PROCB_TSCOFFSET;
 			vmx->cr2 = getcr2();
@@ -1859,7 +1862,10 @@ vmxproc(void *vmxp)
 			if(rc < 0)
 				error("vmlaunch failed");
 			vmx->launched = 1;
-			processexit(vmx);
+			if(gotsvm)
+				svmprocessexit(vmx);
+			else
+				processexit(vmx);
 		}else{
 			up->psstate = "Idle";
 			sleep(&vmx->cmdwait, gotcmd, vmx);
@@ -2431,3 +2437,184 @@ Dev vmxdevtab = {
 	vmxremove,
 	devwstat,
 };
+
+/*
+ * AMD SVM backend (roadmap 1.5).  Machines that ship amdgpu are usually
+ * AMD, where the same #X interface is served through VMCB/VMRUN instead of
+ * VMCS/VMLAUNCH.  Detection is CPUID Fn8000_0001:ECX[2]; enabling sets
+ * EFER.SVME.  The VMCB holds the control area, the guest save area and the
+ * host save area that VMRUN writes on entry.  Field offsets follow the AMD
+ * APM vol. 2 layout and should be re-checked against a printed copy before
+ * real hardware bring-up.
+ */
+extern int svmvmrun(Ureg *, uvlong);
+
+enum {
+	MSR_EFER	= 0xC0000080,
+	EFERSVME	= 1<<12,
+
+	/* VMCB control area */
+	VMCB_CR_READ	= 0x000,
+	VMCB_CR_WRITE	= 0x002,
+	VMCB_DR_READ	= 0x004,
+	VMCB_DR_WRITE	= 0x006,
+	VMCB_EXCP_INTER	= 0x008,
+	VMCB_VECTOR3	= 0x00C,
+	VMCB_INSN_INTER	= 0x010,
+	VMCB_INSN2	= 0x014,
+	VMCB_ASID	= 0x018,
+	/* VMCB state save area (guest) */
+	VMCB_ES		= 0x040,
+	VMCB_CS		= 0x080,
+	VMCB_SS		= 0x0D8,
+	VMCB_GDTR	= 0x068,
+	VMCB_IDTR	= 0x078,
+	VMCB_G_PAT	= 0x0C8,
+	VMCB_CPL	= 0x0CA,
+	VMCB_EFER	= 0x0D0,
+	VMCB_G_CR0	= 0x0F8,
+	VMCB_G_CR3	= 0x100,
+	VMCB_G_CR4	= 0x108,
+	VMCB_G_DR6	= 0x128,
+	VMCB_G_DR7	= 0x130,
+	VMCB_G_RAX	= 0x1B8,
+	VMCB_G_RSP	= 0x1D8,
+	VMCB_G_RIP	= 0x1E0,
+	VMCB_G_RFLAGS	= 0x1E8,
+	/* VMCB exit fields */
+	VMCB_EXITCODE	= 0x440,
+	VMCB_EXITINFO1	= 0x448,
+	VMCB_EXITINFO2	= 0x450,
+	VMCB_EXITINTINF	= 0x458,
+
+	/* SVM intercept bits */
+	IE_CPUID	= 1<<28,
+	IE_MSR		= 1<<23,
+	IE_IOIO		= 1<<27,
+
+	/* #VMEXIT codes */
+	SVMEX_INTR	= 0x60,
+	SVMEX_CPUID	= 0x72,
+	SVMEX_VMMCALL	= 0x73,
+	SVMEX_MSR	= 0x7C,
+	SVMEX_IOIO	= 0x7B,
+	SVMEX_NPF	= 0x400,
+};
+
+static int gotsvm;
+
+static void svmprocinit(Vmx *);
+
+static int
+svmdetect(void)
+{
+	ulong regs[4];
+
+	cpuid(0x80000000, 0, regs);
+	if(regs[0] < 0x80000001)
+		return -1;
+	cpuid(0x80000001, 0, regs);
+	if((regs[2] & 1<<2) == 0)	/* ECX.SVM */
+		return -1;
+	gotsvm = 1;
+	return 0;
+}
+
+static void
+svmenable(void)
+{
+	uvlong efer;
+
+	rdmsr(MSR_EFER, &efer);
+	if((efer & EFERSVME) == 0)
+		wrmsr(MSR_EFER, efer | EFERSVME);
+}
+
+static void
+svmput64(Vmx *v, u32int off, u64int val)
+{
+	*(u64int *)(v->vmcs + off) = val;
+}
+
+static u64int
+svmget64(Vmx *v, u32int off)
+{
+	return *(u64int *)(v->vmcs + off);
+}
+
+/* initial 64-bit flat guest state; the userland side fine-tunes it
+ * through the regs file once the SVM tables are wired up */
+static void
+svmprocinit(Vmx *v)
+{
+	u32int seg;
+
+	memset(v->vmcs, 0, sizeof v->vmcs);
+	/* intercept CPUID, MSR, IO and the exceptions we emulate */
+	svmput64(v, VMCB_CR_READ, 0);
+	svmput64(v, VMCB_CR_WRITE, 0);
+	svmput64(v, VMCB_DR_READ, 0);
+	svmput64(v, VMCB_DR_WRITE, 0);
+	svmput64(v, VMCB_EXCP_INTER, 1<<13 | 1<<6 | 1<<14);	/* #GP #UD #PF */
+	svmput64(v, VMCB_VECTOR3, 0);
+	svmput64(v, VMCB_INSN_INTER, IE_CPUID | IE_MSR | IE_IOIO);
+	svmput64(v, VMCB_INSN2, 0);
+	svmput64(v, VMCB_ASID, 1);
+
+	/* flat segments: selector, attribute, limit, base */
+	for(seg = 0; seg < 5; seg++){
+		svmput64(v, VMCB_CS + 16*seg, 0);
+		*(u32int *)(v->vmcs + VMCB_CS + 16*seg) = seg == 0 ? 0x08 : 0x10;
+		*(u32int *)(v->vmcs + VMCB_CS + 16*seg + 4) = 0xa09b;	/* code */
+		*(u64int *)(v->vmcs + VMCB_CS + 16*seg + 8) = -1ULL >> 4;
+	}
+	svmput64(v, VMCB_CPL, 0);
+	svmput64(v, VMCB_G_PAT, 0x0007040600070406ULL);
+	svmput64(v, VMCB_EFER, 1<<10 | 1<<11);	/* LME | LMA */
+	svmput64(v, VMCB_G_CR0, 0x80000011);	/* PG CD NW ET */
+	svmput64(v, VMCB_G_CR4, 1<<5 | 1<<9);	/* PAE PGE */
+	svmput64(v, VMCB_G_RFLAGS, 0x202);
+	svmput64(v, VMCB_G_DR7, 0x400);
+}
+
+static int
+svmrun(Vmx *v)
+{
+	int rc;
+
+	if(!v->launched)
+		svmprocinit(v);
+	svmenable();
+	rc = svmvmrun(&v->ureg, PADDR(v->vmcs));
+	v->launched = 1;
+	return rc;
+}
+
+/* decode a #VMEXIT; INTR is passed through like processexit does for VMX,
+ * the emulation-serviced exits are reported until the SVM field tables are
+ * routed through the regs file */
+static void
+svmprocessexit(Vmx *v)
+{
+	u64int code;
+
+	code = svmget64(v, VMCB_EXITCODE);
+	switch(code){
+	case SVMEX_INTR:
+		v->state = VMXREADY;
+		return;
+	case SVMEX_CPUID:
+	case SVMEX_MSR:
+	case SVMEX_IOIO:
+	case SVMEX_VMMCALL:
+	case SVMEX_NPF:
+		iprint("vmx: svm exit #%#llux info %#llux %#llux\n",
+			code, svmget64(v, VMCB_EXITINFO1), svmget64(v, VMCB_EXITINFO2));
+		v->state = VMXREADY;
+		return;
+	default:
+		iprint("vmx: unknown svm exit #%#llux\n", code);
+		v->state = VMXREADY;
+		return;
+	}
+}

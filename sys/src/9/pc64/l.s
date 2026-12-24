@@ -899,6 +899,70 @@ _vmout2:
 	MOVQ	$-2, AX
 	RET
 
+/* AMD SVM instructions (roadmap 1.5 backend) */
+
+/*
+ * svmvmrun(Ureg *u, uvlong vmcbpa)
+ * VMRUN takes the VMCB physical address in RAX.  It performs CLGI itself,
+ * loads guest GPRs from the VMCB save area, and on #VMEXIT restores host
+ * control state from the VMCB host save area.  Guest GPRs are still in the
+ * registers at exit, so store them back into the Ureg like vmrestore does
+ * for VMX.
+ */
+TEXT svmvmrun(SB), 1, $-4
+	MOVQ	ureg+0(FP), BP
+	MOVQ	0x08(BP), BX
+	MOVQ	0x10(BP), CX
+	MOVQ	0x18(BP), DX
+	MOVQ	0x20(BP), SI
+	MOVQ	0x28(BP), DI
+	MOVQ	0x38(BP), R8
+	MOVQ	0x40(BP), R9
+	MOVQ	0x48(BP), R10
+	MOVQ	0x50(BP), R11
+	MOVQ	0x58(BP), R12
+	MOVQ	0x60(BP), R13
+	MOVQ	0x68(BP), R14
+	MOVQ	0x70(BP), R15
+	MOVQ	vmcb+8(FP), AX
+	BYTE	$0x0f; BYTE $0x01; BYTE $0xd8	/* VMRUN AX */
+
+	/* on #VMEXIT: guest GPRs are in the registers again */
+	MOVQ	ureg+0(FP), BP
+	MOVQ	AX, 0x00(BP)
+	MOVQ	BX, 0x08(BP)
+	MOVQ	CX, 0x10(BP)
+	MOVQ	DX, 0x18(BP)
+	MOVQ	SI, 0x20(BP)
+	MOVQ	DI, 0x28(BP)
+	MOVQ	R8, 0x38(BP)
+	MOVQ	R9, 0x40(BP)
+	MOVQ	R10, 0x48(BP)
+	MOVQ	R11, 0x50(BP)
+	MOVQ	R12, 0x58(BP)
+	MOVQ	R13, 0x60(BP)
+	MOVQ	R14, 0x68(BP)
+	MOVQ	R15, 0x70(BP)
+	BYTE	$0x65; MOVQ 0, RMACH	/* MOVQ GS:(0), RMACH */
+	MOVQ	16(RMACH), RUSER
+	BYTE	$0x0f; BYTE $0x01; BYTE $0xdc	/* STGI: CLGI cleared IF */
+	XORL	AX, AX
+	RET
+
+TEXT svmvmload(SB), 1, $-4
+	/* svmvmload(uvlong vmcbpa): VMLOAD AX */
+	MOVQ	vmcb+0(FP), AX
+	BYTE	$0x0f; BYTE $0x01; BYTE $0xda
+	XORL	AX, AX
+	RET
+
+TEXT svmvmsave(SB), 1, $-4
+	/* svmvmsave(uvlong vmcbpa): VMSAVE AX */
+	MOVQ	vmcb+0(FP), AX
+	BYTE	$0x0f; BYTE $0x01; BYTE $0xdb
+	XORL	AX, AX
+	RET
+
 /*
  */
 TEXT touser(SB), 1, $-4

@@ -19,10 +19,14 @@ typedef struct V9pfid V9pfid;
 enum {
 	BUFCHAIN = 1,
 	BUFWR = 2,
-	
+	BUFDIR = 4,	/* indirect: buffer is a descriptor table */
+
 	USEDNOIRQ = 1,
-	
+
 	DRIVEROK = 4, /* devstat */
+	VIOFEVENTIDX = 1<<22,
+	VIOFINDIRECT = 1<<23,
+	VIOFVERSION1 = 1ULL<<32,
 };
 
 struct VIOBuf {
@@ -157,10 +161,11 @@ checkdesc(VIOQueue *q, int i)
 VIOBuf *
 viogetbuf(VIOQueue *q, int wait)
 {
-	u16int gidx;
+	u16int gidx, head;
 	VIOBuf *b, *rb, **bp;
-	void *dp;
-	
+	void *dp, *tab;
+	u32int tn, tl;
+
 	qlock(q);
 waitloop:
 	while((q->d->devstat & DRIVEROK) == 0 || q->desc == nil || (gidx = GET16(q->avail, 2), gidx == q->availidx)){
@@ -170,13 +175,17 @@ waitloop:
 		}
 		rsleep(q);
 	}
-	dp = checkdesc(q, GET16(q->avail, 4 + 2 * (q->availidx % q->size)));
+	head = GET16(q->avail, 4 + 2 * (q->availidx % q->size));
+	dp = checkdesc(q, head);
+	tab = nil;
+	tl = 0;
+	tn = 0;
 	rb = nil;
 	bp = &rb;
 	for(;;){
 		b = emalloc(sizeof(VIOBuf));
 		b->qu = q;
-		b->idx = (u8int(*)[16])dp - q->desc;
+		b->idx = head;
 		b->addr = GET64(dp, 0);
 		b->len = GET32(dp, 8);
 		b->flags = GET16(dp, 12);
@@ -186,14 +195,44 @@ waitloop:
 			free(b);
 			break;
 		}
+		if((b->flags & BUFDIR) != 0){
+			/* indirect descriptor: the buffer is a table of
+			 * descriptors chained until one without NEXT; the
+			 * link descriptor itself carries no data */
+			if(tab != nil){
+				vmerror("virtio device %#x: nested indirect descriptor, ignoring buffer", q->d->pci->bdf);
+				free(b);
+				break;
+			}
+			tab = b->p;
+			tl = b->len >> 4;
+			free(b);
+			if(tl == 0){
+				vmerror("virtio device %#x: empty indirect descriptor table", q->d->pci->bdf);
+				break;
+			}
+			dp = tab;
+			tn = 0;
+			continue;
+		}
 		*bp = b;
 		b->head = rb;
 		bp = &b->next;
 		if((b->flags & BUFCHAIN) == 0) break;
-		dp = checkdesc(q, GET16(dp, 14));
-		if(dp == nil) break;
+		if(tab != nil){
+			if(++tn >= tl){
+				vmerror("virtio device %#x: indirect table without final descriptor, truncating buffer", q->d->pci->bdf);
+				break;
+			}
+			dp = (u8int*)tab + 16 * tn;
+		}else{
+			dp = checkdesc(q, GET16(dp, 14));
+			if(dp == nil) break;
+		}
 	}
 	q->availidx++;
+	if((q->d->guestfeat & VIOFEVENTIDX) != 0 && q->used != nil)
+		PUT16(q->used, 4 + 8 * (u64int)q->size, q->availidx);
 	if(rb == nil) goto waitloop;
 	q->livebuf++;
 	qunlock(q);
@@ -206,7 +245,9 @@ vioputbuf(VIOBuf *b)
 	VIOBuf *bn;
 	VIOQueue *q;
 	u8int *p;
-	
+	int needirq;
+
+	needirq = 0;
 	if(b == nil) return;
 	q = b->qu;
 	qlock(q);
@@ -221,11 +262,19 @@ vioputbuf(VIOBuf *b)
 		PUT32(p, 4, b->wptr);
 		PUT32(p, 0, b->idx);
 		PUT16(q->used, 2, ++q->usedidx);
+		if(q->avail != nil){
+			if((q->d->guestfeat & VIOFEVENTIDX) != 0)
+				/* driver asked for a kick when used.idx reaches
+				 * used_event + 1 (avail ring tail field) */
+				needirq = (u16int)q->usedidx == (u16int)(GET16(q->avail, 4 + 2 * (u64int)q->size) + 1);
+			else
+				needirq = (GET16(q->avail, 0) & USEDNOIRQ) == 0;
+		}
 	}
 	if(--q->livebuf <= 0)
 		rwakeup(&q->livebufrend);
 	qunlock(q);
-	if(q->avail != nil && (GET16(q->avail, 0) & USEDNOIRQ) == 0)
+	if(needirq)
 		vioirq(q->d, 1);
 end:
 	while(b != nil){
@@ -446,6 +495,8 @@ vicfgr(VIODev *v, u16int o)
 	case 0x19: return 0;
 	case 0x1c: return q != nil ? q->enable : 0;
 	case 0x1d: return 0;
+	case 0x1e: return q != nil ? q - v->qu : 0;
+	case 0x1f: return 0;
 	}
 	return o < sizeof(v->cc) ? v->cc[o] : 0;
 }
@@ -459,6 +510,13 @@ vicfgw(VIODev *v, u16int o, u8int b)
 		return;
 	v->cc[o] = b;
 	q = v->qsel < v->nqu ? &v->qu[v->qsel] : nil;
+	if(o >= 0x20 && o < 0x38 && q != nil){
+		/* modern queue setup: desc/avail/used are separate 64-bit
+		 * guest addresses written through the common config */
+		q->daddr = GET64(v->cc, 0x20);
+		q->aaddr = GET64(v->cc, 0x28);
+		q->uaddr = GET64(v->cc, 0x30);
+	}
 	switch(o){
 	case 0x03:
 		v->dfsel = GET32(v->cc, 0);
@@ -940,7 +998,7 @@ mkvionet(char *net)
 		}
 	}
 	d->net.flags = flags;
-	d->devfeat = 1<<5|1<<16|1<<17|1<<18|1<<20;
+	d->devfeat = 1<<5|1<<16|1<<17|1<<18|1<<20|VIOFEVENTIDX|VIOFINDIRECT|VIOFVERSION1;
 	d->io = vionetio;
 	d->reset = vionetreset;
 	d->net.readfd = d->net.writefd = fd;
@@ -1042,6 +1100,7 @@ mkvioblk(char *fn)
 	d = mkviodev(0x1001, 0x018000, 2, 1);
 	mkvioqueue(d, 32, viowakeup);
 	d->io = vioblkio;
+	d->devfeat = VIOFEVENTIDX|VIOFINDIRECT|VIOFVERSION1;
 	d->blk.fd = fd;
 	d->blk.size = seek(fd, 0, 2) >> 9;
 	proccreate(vioblkproc, d, 16384);
@@ -2162,7 +2221,7 @@ mkvio9p(char *root)
 	d = mkviodev(0x1009, 0x018000, 9, 1);
 	mkvioqueue(d, 256, viowakeup);
 	d->io = v9pio;
-	d->devfeat = 1;
+	d->devfeat = 1|VIOFEVENTIDX|VIOFINDIRECT|VIOFVERSION1;
 	d->p9.root = v9psdup(root);
 	d->p9.msize = 8192;
 	n = strlen(v9ptag);
@@ -2449,7 +2508,7 @@ mkviosnd(char *unused)
 		return -1;
 	}
 	d = mkviodevmem(0x1059, 0x040100, 25, 4);
-	d->devfeat = 1ULL << 32;
+	d->devfeat = 1ULL<<32|VIOFEVENTIDX|VIOFINDIRECT;
 	d->io = vsndio;
 	d->reset = vsndreset;
 	PUT32(d->snd.cfg, 0, VSNDJACKS);

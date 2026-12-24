@@ -254,6 +254,15 @@ echo '* compiling libsec' 1>&2
 echo '* compiling libsec/amd64' 1>&2
 (cd "$R/sys/src/libsec/amd64" && for s in `ls *.s`; do 6a $s || exit 1; done)
 
+# --- kernel hypervisor ------------------------------------------------------
+
+# the #X device (devvmx) compiles against the kernel headers with the same
+# real 6c; SVM and VT-x paths must both compile cleanly
+echo '* compiling kernel devvmx' 1>&2
+(cd "$R/sys/src/9/pc" || exit 1
+	6c -FVw -I$R/amd64/include -I$R/sys/include -I. -I../port -I../pc64 \
+		devvmx.c || exit 1) || exit 1
+
 # --- vmx -------------------------------------------------------------------
 
 echo '* compiling and linking vmx' 1>&2
@@ -309,5 +318,6 @@ VMOBJS='vmx ksetup exith io ide vga pci virtio vesa 9p x86 nanosec'
 	fi )
 
 find "$R/sys/src/cmd/vmx" "$R/sys/src/libc" "$R/sys/src/libthread" \
-	"$R/sys/src/libdraw" "$R/sys/src/libip" "$R/sys/src/libsec" -name '*.6' -delete
+	"$R/sys/src/libdraw" "$R/sys/src/libip" "$R/sys/src/libsec" \
+	"$R/sys/src/9/pc" -name '*.6' -delete
 echo '* done: ' "$B/6.vmx" "$B/6.vmxgdb"

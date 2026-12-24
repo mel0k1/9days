@@ -344,12 +344,21 @@ vmxprocrestore(Proc *p)
 	splx(s);
 }
 
+static int gotsvm;
+static uchar *svmiopm, *svmsrpm, *svmhsave;
+static u64int svmcsread(u32int);
+static int svmcswrite(u32int, u64int);
+static int svmdetect(void);
+static int svmrun(Vmx *);
+
 static u64int
 vmcsread(u32int addr)
 {
 	int rc;
 	u64int val;
 
+	if(gotsvm)
+		return svmcsread(addr);
 	val = 0;
 	rc = vmread(addr, (uintptr *) &val);
 	if(rc >= 0 && sizeof(uintptr) == 4 && (addr & 0x6000) == 0x2000)
@@ -366,7 +375,11 @@ static void
 vmcswrite(u32int addr, u64int val)
 {
 	int rc;
-	
+
+	if(gotsvm){
+		svmcswrite(addr, val);
+		return;
+	}
 	rc = vmwrite(addr, val);
 	if(rc >= 0 && sizeof(uintptr) == 4 && (addr & 0x6000) == 0x2000)
 		rc = vmwrite(addr | 1, val >> 32);
@@ -1862,10 +1875,7 @@ vmxproc(void *vmxp)
 			if(rc < 0)
 				error("vmlaunch failed");
 			vmx->launched = 1;
-			if(gotsvm)
-				svmprocessexit(vmx);
-			else
-				processexit(vmx);
+			processexit(vmx);
 		}else{
 			up->psstate = "Idle";
 			sleep(&vmx->cmdwait, gotcmd, vmx);
@@ -2451,57 +2461,55 @@ extern int svmvmrun(Ureg *, uvlong);
 
 enum {
 	MSR_EFER	= 0xC0000080,
+	MSR_VM_HSAVE_PA	= 0xC0010118,
 	EFERSVME	= 1<<12,
 
-	/* VMCB control area */
-	VMCB_CR_READ	= 0x000,
-	VMCB_CR_WRITE	= 0x002,
-	VMCB_DR_READ	= 0x004,
-	VMCB_DR_WRITE	= 0x006,
-	VMCB_EXCP_INTER	= 0x008,
-	VMCB_VECTOR3	= 0x00C,
-	VMCB_INSN_INTER	= 0x010,
-	VMCB_INSN2	= 0x014,
-	VMCB_ASID	= 0x018,
-	/* VMCB state save area (guest) */
-	VMCB_ES		= 0x040,
-	VMCB_CS		= 0x080,
-	VMCB_SS		= 0x0D8,
-	VMCB_GDTR	= 0x068,
-	VMCB_IDTR	= 0x078,
-	VMCB_G_PAT	= 0x0C8,
-	VMCB_CPL	= 0x0CA,
-	VMCB_EFER	= 0x0D0,
-	VMCB_G_CR0	= 0x0F8,
-	VMCB_G_CR3	= 0x100,
-	VMCB_G_CR4	= 0x108,
-	VMCB_G_DR6	= 0x128,
-	VMCB_G_DR7	= 0x130,
-	VMCB_G_RAX	= 0x1B8,
-	VMCB_G_RSP	= 0x1D8,
-	VMCB_G_RIP	= 0x1E0,
-	VMCB_G_RFLAGS	= 0x1E8,
-	/* VMCB exit fields */
-	VMCB_EXITCODE	= 0x440,
-	VMCB_EXITINFO1	= 0x448,
-	VMCB_EXITINFO2	= 0x450,
-	VMCB_EXITINTINF	= 0x458,
+	/* VMCB control area (AMD APM vol. 2; verified against Linux
+	 * arch/x86/include/asm/svm.h) */
+	VMCB_IOPM	= 0x040,	/* u64 */
+	VMCB_MSRPM	= 0x048,	/* u64 */
+	VMCB_ASID	= 0x058,	/* u32 */
+	VMCB_TLBCTL	= 0x05C,	/* u8 */
+	VMCB_INTCTL	= 0x060,	/* u32 */
+	VMCB_EXITCODE	= 0x070,	/* u64 */
+	VMCB_EXITINFO1	= 0x078,	/* u64 */
+	VMCB_EXITINFO2	= 0x080,	/* u64 */
+	VMCB_EXITINTINF	= 0x088,	/* u32 */
 
-	/* SVM intercept bits */
-	IE_CPUID	= 1<<28,
-	IE_MSR		= 1<<23,
-	IE_IOIO		= 1<<27,
+	/* VMCB state save area at 0x400: guest state before VMRUN and after
+	 * #VMEXIT; the host state goes to the separate page whose physical
+	 * address is written to MSR VM_HSAVE_PA */
+	VMCB_SAVE	= 0x400,
+	VMCB_CPL	= VMCB_SAVE+0x0CB,
+	VMCB_EFER	= VMCB_SAVE+0x0D0,
+	VMCB_CR4	= VMCB_SAVE+0x150,
+	VMCB_CR3	= VMCB_SAVE+0x158,
+	VMCB_CR0	= VMCB_SAVE+0x160,
+	VMCB_DR7	= VMCB_SAVE+0x168,
+	VMCB_RFLAGS	= VMCB_SAVE+0x178,
+	VMCB_RIP	= VMCB_SAVE+0x180,
+	VMCB_RSP	= VMCB_SAVE+0x1D8,
+	VMCB_RAX	= VMCB_SAVE+0x1F8,
+	VMCB_CR2	= VMCB_SAVE+0x240,
+	VMCB_G_PAT	= VMCB_SAVE+0x268,
 
-	/* #VMEXIT codes */
+	/* #VMEXIT codes and their VT-x exit-reason equivalents; the user
+	 * side (x86.c) switches on the VT-x numbers, so the exitreason
+	 * regs field translates */
 	SVMEX_INTR	= 0x60,
 	SVMEX_CPUID	= 0x72,
 	SVMEX_VMMCALL	= 0x73,
-	SVMEX_MSR	= 0x7C,
 	SVMEX_IOIO	= 0x7B,
+	SVMEX_MSR	= 0x7C,
 	SVMEX_NPF	= 0x400,
-};
 
-static int gotsvm;
+	VMX_EXINTR	= 1,
+	VMX_CPUID	= 10,
+	VMX_VMCALL	= 18,
+	VMX_IOIO	= 30,
+	VMX_MSR		= 31,
+	VMX_EPTVIOL	= 48,
+};
 
 static void svmprocinit(Vmx *);
 
@@ -2523,58 +2531,222 @@ svmdetect(void)
 static void
 svmenable(void)
 {
-	uvlong efer;
+	vlong efer;
 
 	rdmsr(MSR_EFER, &efer);
 	if((efer & EFERSVME) == 0)
 		wrmsr(MSR_EFER, efer | EFERSVME);
+	/* one host save page for the whole system; two vCPUs running on
+	 * different cores at the same time would clash on it */
+	rdmsr(MSR_VM_HSAVE_PA, &efer);
+	if(efer == 0 && svmhsave != nil)
+		wrmsr(MSR_VM_HSAVE_PA, PADDR(svmhsave));
+}
+
+/* read and write VMCB fields of arbitrary width (the layout is byte
+ * granular, unlike VMCS, which encodes field width in the address) */
+static u64int
+svmget64(Vmx *v, u32int off)
+{
+	u64int val;
+
+	memmove(&val, v->vmcs + off, 8);
+	return val;
 }
 
 static void
 svmput64(Vmx *v, u32int off, u64int val)
 {
-	*(u64int *)(v->vmcs + off) = val;
+	memmove(v->vmcs + off, &val, 8);
+}
+
+/* translation of the VMCS field encodes the regs file uses into VMCB
+ * offsets; the segment field groups are regular, so they are computed.
+ * VMX and VMCB segment attribute layouts match in bits 0..15 (type, S,
+ * DPL, P, AVL, L, DB, G); the VMX "unusable" bit is dropped on the way
+ * in, an attribute of 0 marks the segment not present for SVM */
+static int
+svmsegidx(u32int addr)
+{
+	if(addr >= GUEST_ES && addr <= GUEST_TR && (addr & 1) == 0)
+		return (addr - GUEST_ES) / 2;
+	if(addr >= GUEST_ESLIMIT && addr <= GUEST_TRLIMIT && (addr & 1) == 0)
+		return (addr - GUEST_ESLIMIT) / 2;
+	if(addr >= GUEST_ESPERM && addr <= GUEST_TRPERM && (addr & 1) == 0)
+		return (addr - GUEST_ESPERM) / 2;
+	if(addr >= GUEST_ESBASE && addr <= GUEST_TRBASE && (addr & 1) == 0)
+		return (addr - GUEST_ESBASE) / 2;
+	return -1;
+}
+
+/* VMX selector order ES CS SS DS FS GS LDTR TR maps onto the VMCB save
+ * area segment order ES CS SS DS FS GS GDTR LDTR IDTR TR */
+static int svmsegmap[8] = {0, 1, 2, 3, 4, 5, 7, 10};
+
+static u32int
+svmsegoff(int i)
+{
+	return VMCB_SAVE + svmsegmap[i] * 16;
 }
 
 static u64int
-svmget64(Vmx *v, u32int off)
+svmcsread(u32int addr)
 {
-	return *(u64int *)(v->vmcs + off);
+	Vmx *v;
+	int i;
+
+	v = vmxmach->active;
+	if(v == nil)
+		return 0;
+	switch(addr){
+	case GUEST_RIP:	return svmget64(v, VMCB_RIP);
+	case GUEST_RSP:	return svmget64(v, VMCB_RSP);
+	case GUEST_RFLAGS:	return svmget64(v, VMCB_RFLAGS);
+	case GUEST_CR0:	return svmget64(v, VMCB_CR0);
+	case GUEST_CR3:	return svmget64(v, VMCB_CR3);
+	case GUEST_CR4:	return svmget64(v, VMCB_CR4);
+	case GUEST_IA32_EFER:	return svmget64(v, VMCB_EFER);
+	case GUEST_IA32_PAT:	return svmget64(v, VMCB_G_PAT);
+	case GUEST_DR7:	return svmget64(v, VMCB_DR7);
+	case GUEST_GDTRBASE:	return svmget64(v, svmsegoff(6) + 8);
+	case GUEST_IDTRBASE:	return svmget64(v, svmsegoff(8) + 8);
+	case GUEST_GDTRLIMIT:	return svmget64(v, svmsegoff(6) + 4) & 0xffffffff;
+	case GUEST_IDTRLIMIT:	return svmget64(v, svmsegoff(8) + 4) & 0xffffffff;
+	case GUEST_CR0SHADOW:
+	case GUEST_CR4SHADOW:
+		/* VMX keeps a shadow CR with the kernel-hidden bits; SVM has
+		 * no such split, report the real register */
+		return svmcsread(addr == GUEST_CR0SHADOW ? GUEST_CR0 : GUEST_CR4);
+	case GUEST_CR0MASK:
+	case GUEST_CR4MASK:
+		/* no hidden-bit masking on SVM */
+		return 0;
+	case VM_EXREASON:
+		/* translate the #VMEXIT code into the VT-x number the user
+		 * side switches on */
+		i = svmget64(v, VMCB_EXITCODE);
+		switch(i){
+		case SVMEX_INTR:	return VMX_EXINTR;
+		case SVMEX_CPUID:	return VMX_CPUID;
+		case SVMEX_VMMCALL:	return VMX_VMCALL;
+		case SVMEX_IOIO:	return VMX_IOIO;
+		case SVMEX_MSR:	return VMX_MSR;
+		case SVMEX_NPF:	return VMX_EPTVIOL;
+		}
+		return i;
+	case VM_EXINTRINFO:
+		return svmget64(v, VMCB_EXITINTINF) & 0xffffffff;
+	}
+	i = svmsegidx(addr);
+	if(i >= 0){
+		if(addr >= GUEST_ES && addr <= GUEST_TR)
+			return svmget64(v, svmsegoff(i)) & 0xffff;
+		if(addr >= GUEST_ESLIMIT && addr <= GUEST_TRLIMIT)
+			return svmget64(v, svmsegoff(i) + 4) & 0xffffffff;
+		if(addr >= GUEST_ESPERM && addr <= GUEST_TRPERM)
+			return svmget64(v, svmsegoff(i) + 2) & 0xffff;
+		return svmget64(v, svmsegoff(i) + 8);	/* base */
+	}
+	return 0;
+}
+
+static int
+svmcswrite(u32int addr, u64int val)
+{
+	Vmx *v;
+	u64int o;
+	int i;
+
+	v = vmxmach->active;
+	if(v == nil)
+		return 0;
+	switch(addr){
+	case GUEST_RIP:	svmput64(v, VMCB_RIP, val);	return 0;
+	case GUEST_RSP:	svmput64(v, VMCB_RSP, val);	return 0;
+	case GUEST_RFLAGS:	svmput64(v, VMCB_RFLAGS, val);	return 0;
+	case GUEST_CR0:	svmput64(v, VMCB_CR0, val);	return 0;
+	case GUEST_CR3:	svmput64(v, VMCB_CR3, val);	return 0;
+	case GUEST_CR4:	svmput64(v, VMCB_CR4, val);	return 0;
+	case GUEST_IA32_EFER:	svmput64(v, VMCB_EFER, val);	return 0;
+	case GUEST_IA32_PAT:	svmput64(v, VMCB_G_PAT, val);	return 0;
+	case GUEST_DR7:	svmput64(v, VMCB_DR7, val);	return 0;
+	case GUEST_GDTRBASE:	svmput64(v, svmsegoff(6) + 8, val);	return 0;
+	case GUEST_IDTRBASE:	svmput64(v, svmsegoff(8) + 8, val);	return 0;
+	case GUEST_GDTRLIMIT:
+		memmove(v->vmcs + svmsegoff(6) + 4, &val, 4);
+		return 0;
+	case GUEST_IDTRLIMIT:
+		memmove(v->vmcs + svmsegoff(8) + 4, &val, 4);
+		return 0;
+	case GUEST_CR0SHADOW:
+	case GUEST_CR4SHADOW:
+	case GUEST_CR0MASK:
+	case GUEST_CR4MASK:
+		return 0;
+	}
+	i = svmsegidx(addr);
+	if(i >= 0){
+		if(addr >= GUEST_ES && addr <= GUEST_TR){
+			o = svmget64(v, svmsegoff(i));
+			o = o & ~0xffffULL | (val & 0xffff);
+			svmput64(v, svmsegoff(i), o);
+			return 0;
+		}
+		if(addr >= GUEST_ESLIMIT && addr <= GUEST_TRLIMIT){
+			memmove(v->vmcs + svmsegoff(i) + 4, &val, 4);
+			return 0;
+		}
+		if(addr >= GUEST_ESPERM && addr <= GUEST_TRPERM){
+			/* keep the u16 attribute; drop VMX-specific bits above 15 */
+			o = svmget64(v, svmsegoff(i));
+			o = o & ~0xffff0000ULL | ((val & 0xffff) << 16);
+			svmput64(v, svmsegoff(i), o);
+			return 0;
+		}
+		svmput64(v, svmsegoff(i) + 8, val);	/* base */
+		return 0;
+	}
+	return 0;
 }
 
 /* initial 64-bit flat guest state; the userland side fine-tunes it
- * through the regs file once the SVM tables are wired up */
+ * through the regs file.  All-zero IOPM and MSRPM mean every IO port
+ * and MSR read/write exits, which is what the userland emulator wants. */
 static void
 svmprocinit(Vmx *v)
 {
-	u32int seg;
+	u32int i;
+	u64int segoff;
 
 	memset(v->vmcs, 0, sizeof v->vmcs);
-	/* intercept CPUID, MSR, IO and the exceptions we emulate */
-	svmput64(v, VMCB_CR_READ, 0);
-	svmput64(v, VMCB_CR_WRITE, 0);
-	svmput64(v, VMCB_DR_READ, 0);
-	svmput64(v, VMCB_DR_WRITE, 0);
-	svmput64(v, VMCB_EXCP_INTER, 1<<13 | 1<<6 | 1<<14);	/* #GP #UD #PF */
-	svmput64(v, VMCB_VECTOR3, 0);
-	svmput64(v, VMCB_INSN_INTER, IE_CPUID | IE_MSR | IE_IOIO);
-	svmput64(v, VMCB_INSN2, 0);
-	svmput64(v, VMCB_ASID, 1);
-
-	/* flat segments: selector, attribute, limit, base */
-	for(seg = 0; seg < 5; seg++){
-		svmput64(v, VMCB_CS + 16*seg, 0);
-		*(u32int *)(v->vmcs + VMCB_CS + 16*seg) = seg == 0 ? 0x08 : 0x10;
-		*(u32int *)(v->vmcs + VMCB_CS + 16*seg + 4) = 0xa09b;	/* code */
-		*(u64int *)(v->vmcs + VMCB_CS + 16*seg + 8) = -1ULL >> 4;
+	if(svmiopm == nil){
+		svmiopm = mallocalign(16384, BY2PG, 0, 0);
+		svmsrpm = mallocalign(8192, BY2PG, 0, 0);
+		svmhsave = mallocalign(BY2PG, BY2PG, 0, 0);
 	}
+	svmput64(v, VMCB_IOPM, PADDR(svmiopm));
+	svmput64(v, VMCB_MSRPM, PADDR(svmsrpm));
+	svmput64(v, VMCB_ASID, 1);
+	svmput64(v, VMCB_TLBCTL, 0);
+	svmput64(v, VMCB_INTCTL, 0);
+
+	/* flat segments: selector | attribute | limit | base per 16 bytes */
+	for(i = 0; i < 6; i++){
+		segoff = svmsegoff(i);
+		svmput64(v, segoff, (i == 0 ? 0x08 : 0x10)
+			| 0xa09bULL << 16
+			| 0xffffffffULL << 32);
+		svmput64(v, segoff + 8, 0);
+	}
+	svmput64(v, svmsegoff(6), 0xffffffffULL << 32);	/* GDTR: limit -1, base 0 */
+	svmput64(v, svmsegoff(8), 0xffffffffULL << 32);	/* IDTR */
 	svmput64(v, VMCB_CPL, 0);
 	svmput64(v, VMCB_G_PAT, 0x0007040600070406ULL);
 	svmput64(v, VMCB_EFER, 1<<10 | 1<<11);	/* LME | LMA */
-	svmput64(v, VMCB_G_CR0, 0x80000011);	/* PG CD NW ET */
-	svmput64(v, VMCB_G_CR4, 1<<5 | 1<<9);	/* PAE PGE */
-	svmput64(v, VMCB_G_RFLAGS, 0x202);
-	svmput64(v, VMCB_G_DR7, 0x400);
+	svmput64(v, VMCB_CR0, 0x80000011);	/* PG CD NW ET */
+	svmput64(v, VMCB_CR4, 1<<5 | 1<<9);	/* PAE PGE */
+	svmput64(v, VMCB_RFLAGS, 0x202);
+	svmput64(v, VMCB_DR7, 0x400);
 }
 
 static int
@@ -2587,34 +2759,8 @@ svmrun(Vmx *v)
 	svmenable();
 	rc = svmvmrun(&v->ureg, PADDR(v->vmcs));
 	v->launched = 1;
+	/* the CR2 that a nested page fault stored in the VMCB is what the
+	 * userland emulator sees through the cr2 regs field */
+	v->cr2 = svmget64(v, VMCB_CR2);
 	return rc;
-}
-
-/* decode a #VMEXIT; INTR is passed through like processexit does for VMX,
- * the emulation-serviced exits are reported until the SVM field tables are
- * routed through the regs file */
-static void
-svmprocessexit(Vmx *v)
-{
-	u64int code;
-
-	code = svmget64(v, VMCB_EXITCODE);
-	switch(code){
-	case SVMEX_INTR:
-		v->state = VMXREADY;
-		return;
-	case SVMEX_CPUID:
-	case SVMEX_MSR:
-	case SVMEX_IOIO:
-	case SVMEX_VMMCALL:
-	case SVMEX_NPF:
-		iprint("vmx: svm exit #%#llux info %#llux %#llux\n",
-			code, svmget64(v, VMCB_EXITINFO1), svmget64(v, VMCB_EXITINFO2));
-		v->state = VMXREADY;
-		return;
-	default:
-		iprint("vmx: unknown svm exit #%#llux\n", code);
-		v->state = VMXREADY;
-		return;
-	}
 }

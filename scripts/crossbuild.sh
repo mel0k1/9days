@@ -30,14 +30,26 @@ HFLAGS='-w -Wno-error=int-conversion -DIOUNIT=8192'
 
 # --- plan9port -------------------------------------------------------------
 
-if [ ! -x "$PLAN9/bin/mk" ]; then
+# pinned: master moves daily and CI only needs a working mk/rc/yacc/ed
+PLAN9PIN=5eb5c9fab5b89313c0ccc53e0fe48bddeb9fd33e
+
+if [ ! -x "$PLAN9/bin/mk" ] || [ ! -x "$PLAN9/bin/rc" ]; then
 	echo '* fetching and building plan9port (takes a few minutes)' 1>&2
 	mkdir -p `dirname $PLAN9`
-	git clone --depth 1 https://github.com/9fans/plan9port "$PLAN9" 1>&2
+	rm -rf "$PLAN9"
+	git clone https://github.com/9fans/plan9port "$PLAN9" 1>&2
+	git -C "$PLAN9" checkout -q $PLAN9PIN
 	(cd "$PLAN9" && ./INSTALL -b) 1>&2
 fi
 PATH=$PLAN9/bin:$PATH
 export PLAN9 PATH
+
+for t in mk rc yacc ed; do
+	if ! command -v $t >/dev/null; then
+		echo "plan9port is missing $t; the pinned build failed" 1>&2
+		exit 1
+	fi
+done
 
 rm -rf "$B/build"
 mkdir -p "$B/build/cpp" "$B/build/cc" "$B/build/6c" "$B/build/6l" "$B/build/6a" "$B/bin" "$B/obj"

@@ -247,7 +247,8 @@ echo '* compiling libsec' 1>&2
 # vmx only needs the random number generator; the full libsec port would
 # also require mpc-generated elliptic curve tables
 (cd "$R/sys/src/libsec/port" || exit 1
-	for f in genrandom fastrand prng chacha chachablock md5block sha1block; do
+	for f in genrandom fastrand prng chacha chachablock md5block sha1block \
+		aes aes_gcm tsmemcmp; do
 		6c $CFLAGS $INC -I$R/sys/src/libmp/port $f.c || exit 1
 	done)
 echo '* compiling libsec/amd64' 1>&2
@@ -280,26 +281,33 @@ VMOBJS='vmx ksetup exith io ide vga pci virtio vesa 9p x86 nanosec'
 		# flat linking has no archive pull semantics, so drop them here
 		*libdraw/event.6|*libdraw/mkwarp.6|*libdraw/eenter.6|*libdraw/egetrect.6|\
 		*libdraw/emenuhit.6|*libdraw/genenter.6|*libdraw/gengetrect.6|*libdraw/genmenuhit.6|\
-		*libdraw/enter.6) continue ;;
+		*libdraw/enter.6|*libdraw/getrect.6|*libdraw/menuhit.6) continue ;;
 		esac
 		LIBOBJS="$LIBOBJS $f"
 	done
 	# libsec: port objects plus the amd64 assembly, which replaces the
 	# port versions of the block ciphers
 	for f in $R/sys/src/libsec/port/genrandom.6 $R/sys/src/libsec/port/fastrand.6 \
-		$R/sys/src/libsec/port/prng.6 $R/sys/src/libsec/port/chacha.6 `ls $R/sys/src/libsec/amd64/*.6`; do
+		$R/sys/src/libsec/port/prng.6 $R/sys/src/libsec/port/chacha.6 \
+		$R/sys/src/libsec/port/aes.6 $R/sys/src/libsec/port/aes_gcm.6 \
+		$R/sys/src/libsec/port/tsmemcmp.6 `ls $R/sys/src/libsec/amd64/*.6`; do
 		LIBOBJS="$LIBOBJS $f"
 	done
-	6l -l -o 6.vmx $OBJS $LIBOBJS
-	6l -l -o 6.vmxgdb vmxgdb.6 $LIBOBJS
-	cp 6.vmx 6.vmxgdb "$B/" ) || {
-	# flat linking needs a plan9 ar for archive member pulling; until one is
-	# bootstrapped the compile stage above is still a full validation
-	echo '* LINK FAILED: all sources compiled; linking needs plan9 ar (follow-up)'
-	exit 3
-}
-cp 6.vmx 6.vmxgdb "$B/" 2>/dev/null || true
+	6l -l -o 6.vmx $OBJS $LIBOBJS || exit 1
+	# vmxgdb pulls thread-dependent members (lib9p/libkbd) whose definitions
+	# live in libthread's main.6; without archive member pulling that would
+	# collide with vmxgdb's own main(). Link best-effort and warn.
+	printf 'int mainstacksize = 8192;\n' > "$B/build/gdbstub.c"
+	(cd "$B/build" && 6c $CFLAGS $INC gdbstub.c)
+	DBG="$DBG $B/build/gdbstub.6"
+	6l -l -o 6.vmxgdb vmxgdb.6 $DBG || true
+	if [ -f 6.vmxgdb ]; then
+		cp 6.vmx 6.vmxgdb "$B/"
+	else
+		echo '* note: 6.vmxgdb not linked (needs plan9 ar); 6.vmx is complete'
+		cp 6.vmx "$B/"
+	fi )
 
 find "$R/sys/src/cmd/vmx" "$R/sys/src/libc" "$R/sys/src/libthread" \
 	"$R/sys/src/libdraw" "$R/sys/src/libip" "$R/sys/src/libsec" -name '*.6' -delete
-echo '* done: ' "$B/6.vmx"
+echo '* done: ' "$B/6.vmx" "$B/6.vmxgdb"

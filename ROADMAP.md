@@ -20,6 +20,10 @@
 
 1.6 Скорость. Современный virtio 1.0, event index и indirect descriptors в vring. После них несколько vcpu с эмуляцией APIC.
 
+Готово: modern-путь virtio-pci стал рабочим — очереди получают отдельные desc/avail/used адреса из common config (раньше адреса писались в конфиг, но в очередь не попадали, и modern-драйвер оставался бы без памяти очереди), queue_notify_off выдаёт номер очереди вместо постоянного нуля, VERSION_1, VIRTIO_RING_F_EVENT_IDX и VIRTIO_RING_F_INDIRECT_DESC рекламируются на net/blk/9p/sound. Event index: устройство пишет avail_event в used-кольцо и поднимает прерывание при пересечении used_event из avail-кольца; indirect: буфер собирается по таблице дескрипторов. Linux-гость с эти фичами пойдёт по modern-пути автоматически. Эмуляция local APIC (sys/src/cmd/vmx/apic.c): MMIO-страница + x2APIC MSR 0x800-0x8ff, IRR/ISR/EOI с приоритетом и TPR, ICR-роутер по APIC id (self/physical/broadcast), LVT-регистры и таймер на thread'е — каркас под мульти-vCPU, доставляется через тот же ctl("irq"), что и i8259.
+
+Осталось: per-CPU regs/run в #X (каждый vcpu — свой Vmx/VMCS/VMCB и свой run-loop в юзерland), injection через interrupt window вместо ctl-слота на один вектор, IOAPIC для routing линейных прерываний, startup-IPI для bringup вторых vcpu.
+
 Результат этапа: на Intel и AMD гость с amdgpu рендерит в окно rio, линукс внутри весит мегабайты и не претендует на роль второй системы.
 
 ## 2. Следом

@@ -868,10 +868,10 @@ lapdeliver(Vmx *t, int vec)
 	if(vec < 16 || vec > 255)
 		return;
 	a = &t->lap;
-	lock(a);
+	ilock(a);
 	if(a->en && (a->spiv & 1<<8) != 0)
 		a->irr[vec >> 5] |= 1 << (vec & 31);
-	unlock(a);
+	iunlock(a);
 }
 
 static int
@@ -966,9 +966,9 @@ lapinject(Vmx *v, u32int *procb)
 	a = &v->lap;
 	if(!lapauth(v->vm))
 		return 0;
-	lock(a);
+	ilock(a);
 	if(!a->en || (a->spiv & 1<<8) == 0 || a->pend >= 0){
-		unlock(a);
+		iunlock(a);
 		return 0;
 	}
 	vec = -1;
@@ -984,18 +984,18 @@ lapinject(Vmx *v, u32int *procb)
 			}
 	}
 	if(vec < 0){
-		unlock(a);
+		iunlock(a);
 		return 0;
 	}
 	if((vmcsread(GUEST_RFLAGS) & 1<<9) == 0 || (vmcsread(GUEST_CANINTR) & 3) != 0){
 		*procb |= PROCB_IRQWIN;
-		unlock(a);
+		iunlock(a);
 		return 0;
 	}
 	a->irr[vec >> 5] &= ~(1 << (vec & 31));
 	a->isr[vec >> 5] |= 1 << (vec & 31);
 	a->pend = vec;
-	unlock(a);
+	iunlock(a);
 	vmcswrite(VMENTRY_INTRINFO, 1<<31 | vec);
 	vmcswrite(VMENTRY_INTRCODE, 0);
 	vmcswrite(VMENTRY_INTRILEN, 0);
@@ -1013,12 +1013,12 @@ lapeoi(Vmx *v)
 	int vec;
 
 	a = &v->lap;
-	lock(a);
+	ilock(a);
 	vec = a->pend;
 	a->pend = -1;
 	if(vec >= 0)
 		a->isr[vec >> 5] &= ~(1 << (vec & 31));
-	unlock(a);
+	iunlock(a);
 }
 
 static u32int
@@ -1233,16 +1233,16 @@ laptick(void)
 		v = (Vmx*)((char*)a - offsetof(Vmx, lap));
 		if(v->vm == nil || v->vm->vcpu[v->vcpuno] != v)
 			continue;
-		lock(a);
+		ilock(a);
 		if(!a->en || (a->spiv & 1<<8) == 0 || (a->lvt[1] & 1<<16) != 0 || a->icrt == 0){
-			unlock(a);
+			iunlock(a);
 			continue;
 		}
 		a->tick -= lapdiv(a->dcr);
 		if(a->tick <= 0){
 			vec = a->lvt[1] & 0xff;
 			a->tick = (a->lvt[1] & 1<<17) != 0 ? a->icrt : 0;
-			unlock(a);
+			iunlock(a);
 			if(vec < 16)
 				continue;
 			if(lapauth(v->vm))
@@ -1256,7 +1256,7 @@ laptick(void)
 			}
 			continue;
 		}
-		unlock(a);
+		iunlock(a);
 	}
 }
 
@@ -1301,12 +1301,12 @@ vcpuinit(Vmx *v)
 	for(i = 0; i < 8; i++)
 		v->dr[i] = 0;
 	v->dr[7] = 0x400;
-	lock(&v->lap);
+	ilock(&v->lap);
 	v->lap.tpr = 0;
 	v->lap.pend = -1;
 	memset(v->lap.irr, 0, sizeof v->lap.irr);
 	memset(v->lap.isr, 0, sizeof v->lap.isr);
-	unlock(&v->lap);
+	iunlock(&v->lap);
 }
 
 static void

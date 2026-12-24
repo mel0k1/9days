@@ -16,7 +16,7 @@
 
 1.4 Ввод и звук. Клавиатура и мышь уже мостятся, для 3D нужен захват и относительный режим мыши. Звук добавим через virtio-sound на /dev/audio, когда гостевые приложения попросят.
 
-1.5 AMD SVM — каркас добавлен. Гипервизор ядра (sys/src/9/pc/devvmx.c) работал только с Intel VT-x, а машины с amdgpu чаще стоят на AMD. Теперь есть SVM-путь: инструкции VMRUN/VMLOAD/VMSAVE в sys/src/9/pc64/l.s, детект по CPUID Fn8000_0001:ECX.SVM, включение EFER.SVME, VMCB-инициализация и декодер #VMEXIT в devvmx.c. Осталось смаршрутизировать таблицы полей SVM через regs-файл, чтобы юзерland-эмулятор в x86.c обслуживал выходы без изменений.
+1.5 AMD SVM — готов. Гипервизор ядра (sys/src/9/pc/devvmx.c) работал только с Intel VT-x, а машины с amdgpu чаще стоят на AMD. Теперь есть SVM-путь: инструкции VMRUN/VMLOAD/VMSAVE в sys/src/9/pc64/l.s, детект по CPUID Fn8000_0001:ECX.SVM, включение EFER.SVME с host save area через MSR VM_HSAVE_PA, инициализация VMCB (IOPM/MSRPM, flat 64-bit state) и ветка VMRUN в run-loop ядра. Поля regs-файла #X транслируются в VMCB-офсеты (vmcsread/vmcswrite при SVM), #VMEXIT-коды переводятся в VT-x-номера, поэтому юзерland-эмулятор в x86.c обслуживает выходы без изменений. Офсеты VMCB сверены с Linux arch/x86/include/asm/svm.h и QEMU target/i386/svm.h; ядерный файл собирается реальным 6c в CI. До выезда на реальное железо: per-CPU host save area (сейчас одна на систему) и физическая проверка на AMD-хосте.
 
 1.6 Скорость. Современный virtio 1.0, event index и indirect descriptors в vring. После них несколько vcpu с эмуляцией APIC.
 

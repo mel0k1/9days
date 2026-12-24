@@ -200,6 +200,8 @@ picupdate(Pic *p)
 		}else
 			n |= p->base;
 		if(m != 0 && irqactive != n){
+			if(ioapicowns(n & 15))
+				return;
 			if(ctl("irq %d", n) < 0)
 				sysfatal("ctl: %r");
 			if(state == VMHALT)
@@ -220,6 +222,7 @@ irqline(int n, int s)
 	u8int ol, m;
 	
 	assert(n >= 0 && n <= 15);
+	ioapicline(n, s);
 	p = &pic[n / 8];
 	n %= 8;
 	ol = p->lines;

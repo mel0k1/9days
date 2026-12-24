@@ -688,6 +688,7 @@ threadmain(int argc, char **argv)
 	vmxsetup();
 	mksegment(segname);
 	reapicinit();
+	ioapicinit();
 	loadkernel(argv[0]);
 	pciinit();
 

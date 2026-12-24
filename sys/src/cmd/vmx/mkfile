@@ -17,6 +17,7 @@ HFILES=dat.h fns.h
 		9p.$O \
 		x86.$O \
 		apic.$O \
+		ioapic.$O \
 		nanosec.$O \
 
 </sys/src/cmd/mkone

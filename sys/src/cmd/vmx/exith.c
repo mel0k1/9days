@@ -202,7 +202,7 @@ cpuid(ExitInfo *ei)
 		ax = cp.ax;
 		bx = cp.bx & 0xffff;
 		/* some features removed, hypervisor added */
-		cx = cp.cx & 0x76de3217 | 0x80000000UL;
+		cx = cp.cx & 0x76fe3217 | 0x80000000UL;
 		dx = cp.dx & 0x0f8aa579;
 		if(leaf1.cx & 1<<27){
 			if(rget("cr4real") & Cr4Osxsave)

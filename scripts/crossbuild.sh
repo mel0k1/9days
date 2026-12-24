@@ -266,7 +266,7 @@ echo '* compiling kernel devvmx' 1>&2
 # --- vmx -------------------------------------------------------------------
 
 echo '* compiling and linking vmx' 1>&2
-VMOBJS='vmx ksetup exith io ide vga pci virtio vesa 9p x86 apic nanosec'
+VMOBJS='vmx ksetup exith io ide vga pci virtio vesa 9p x86 apic ioapic nanosec'
 (cd "$R/sys/src/cmd/vmx" || exit 1
 	for f in $VMOBJS vmxgdb; do 6c $CFLAGS $INC $f.c || exit 1; done
 	OBJS=

@@ -82,11 +82,19 @@ for f in `ls $R/sys/src/libc/fmt/*.6 $R/sys/src/libc/amd64/*.6 \
 	*libc/port/malloc.6|*libc/port/free.6|*libc/port/calloc.6|*libc/port/realloc.6|\
 	*libc/port/atnotify.6|*libc/port/procsetname.6|*libc/port/exits.6|*libc/port/abort.6|\
 	*libc/port/sysfatal.6|*libc/port/_assert.6|\
-	*libc/fmt/print.6|*libc/fmt/fmtlock.6|*libc/fmt/fmtunlock.6) continue ;;
+	*libc/fmt/print.6|*libc/fmt/fmtlock.6|*libc/fmt/fmtunlock.6|\
+	*libc/9sys/convD2M.6|*libc/9sys/convM2D.6|*libc/9sys/convM2S.6|\
+	*libc/9sys/convS2M.6|*libc/9sys/dirmodefmt.6|*libc/9sys/fcallfmt.6|\
+	*libc/9sys/read9pmsg.6) continue ;;
 	$R/sys/src/libc/port/*.6)
 		s=`basename $f .6`
 		[ -f "$R/sys/src/libc/amd64/$s.6" ] && continue ;;
 	esac
+	KLIBOBJS="$KLIBOBJS $f"
+done
+for f in $R/sys/src/libc/9sys/convD2M.6 $R/sys/src/libc/9sys/convM2D.6 \
+	$R/sys/src/libc/9sys/convM2S.6 $R/sys/src/libc/9sys/convS2M.6 \
+	$R/sys/src/libc/9sys/dirmodefmt.6; do
 	KLIBOBJS="$KLIBOBJS $f"
 done
 

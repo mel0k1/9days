@@ -17,11 +17,9 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
-    # the cross toolchain bootstraps 6c/6l/6a from this repo's own sources
-    # and compiles every vmx source with the real 6c; the final link still
-    # needs a plan9 ar for archive member pulling, so this job is advisory
-    # until ar is bootstrapped too
-    continue-on-error: true
+    # bootstraps 6c/6l/6a from this repo's sources and compiles and links
+    # vmx with the real toolchain; 6.vmxgdb is linked best-effort until
+    # a plan9 ar is vendored for archive member pulling
     steps:
       - uses: actions/checkout@v4
       - name: cross-build toolchain and vmx
